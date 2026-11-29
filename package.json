@@ -1,0 +1,35 @@
+{
+  "name": "ticket-booking-backend",
+  "version": "1.0.0",
+  "description": "Concurrency-safe ticket booking backend with PostgreSQL and Razorpay test-mode payments",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js",
+    "test": "jest --runInBand",
+    "migrate": "node-pg-migrate up",
+    "migrate:down": "node-pg-migrate down",
+    "migrate:dev": "node scripts/migrate.mjs up",
+    "migrate:test": "node scripts/migrate.mjs up --test",
+    "payments:refund-queue": "node scripts/list-refund-required.js"
+  },
+  "keywords": [
+    "ticket-booking",
+    "postgresql",
+    "concurrency",
+    "razorpay"
+  ],
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "dotenv": "^18.0.7",
+    "express": "^5.3.0",
+    "node-pg-migrate": "^9.0.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "jest": "^30.5.2",
+    "nodemon": "^3.1.14",
+    "supertest": "^7.3.1"
+  }
+}

@@ -1,0 +1,50 @@
+import dotenv from "dotenv";
+import { runner } from "node-pg-migrate";
+import path from "node:path";
+
+const testMode = process.argv.includes("--test");
+const direction = process.argv.find((arg) => arg === "up" || arg === "down") || "up";
+dotenv.config({
+  path: testMode ? ".env.test" : ".env",
+  override: true,
+  quiet: true,
+});
+
+if (!process.env.PGHOST || !process.env.PGDATABASE || !process.env.PGUSER) {
+  throw new Error("Set PGHOST, PGDATABASE, and PGUSER in the selected env file");
+}
+if (testMode && process.env.PGDATABASE !== "ticket_booking_test") {
+  throw new Error("Refusing test migration: PGDATABASE must be ticket_booking_test");
+}
+if (!testMode && process.env.PGDATABASE === "ticket_booking_test") {
+  throw new Error("Refusing development migration while PGDATABASE is ticket_booking_test");
+}
+
+const composedUrl =
+  `postgres://${encodeURIComponent(process.env.PGUSER)}:${encodeURIComponent(process.env.PGPASSWORD || "")}` +
+  `@${process.env.PGHOST}:${Number(process.env.PGPORT || 5432)}/${process.env.PGDATABASE}`;
+
+// In test mode, deliberately ignore DATABASE_URL so a shell-level dev URL
+// cannot override the dedicated test database selected above. For development,
+// ensure DATABASE_URL names the same database as PGDATABASE before using it.
+let databaseUrl = composedUrl;
+if (!testMode && process.env.DATABASE_URL) {
+  const urlDatabase = decodeURIComponent(
+    new URL(process.env.DATABASE_URL).pathname.slice(1)
+  );
+  if (urlDatabase !== process.env.PGDATABASE) {
+    throw new Error(
+      `Refusing migration: DATABASE_URL targets '${urlDatabase}' but PGDATABASE is '${process.env.PGDATABASE}'`
+    );
+  }
+  databaseUrl = process.env.DATABASE_URL;
+}
+
+await runner({
+  databaseUrl,
+  dir: path.resolve("migrations"),
+  direction,
+  migrationsTable: "pgmigrations",
+  checkOrder: true,
+  verbose: true,
+});
