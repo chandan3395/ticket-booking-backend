@@ -16,7 +16,7 @@ async function main() {
   }
 
   console.table(result.rows);
-  console.log("These payments need manual review/refund handling in Razorpay Dashboard.");
+  console.log("These payments need manual review. Mock payments do not transfer or refund money.");
   console.log("This script does not issue refunds automatically.");
 }
 

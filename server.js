@@ -7,7 +7,7 @@ const paymentRoutes = require("./routes/payments");
 
 const app = express();
 
-// Razorpay signs the exact raw JSON bytes. Preserve them before parsing JSON.
+// The mock provider signs the exact raw JSON bytes. Preserve them before parsing JSON.
 app.use(express.json({
   limit: "100kb",
   verify: (req, res, buffer) => {

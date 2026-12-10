@@ -1,7 +1,7 @@
 {
   "name": "ticket-booking-backend",
   "version": "1.0.0",
-  "description": "Concurrency-safe ticket booking backend with PostgreSQL and Razorpay test-mode payments",
+  "description": "Concurrency-safe ticket booking backend with PostgreSQL and controlled mock payments",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
@@ -17,7 +17,7 @@
     "ticket-booking",
     "postgresql",
     "concurrency",
-    "razorpay"
+    "simulation"
   ],
   "license": "ISC",
   "type": "commonjs",

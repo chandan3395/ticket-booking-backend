@@ -1,10 +1,10 @@
-const crypto = require("node:crypto");
 const pool = require("../db");
-const { createRazorpayOrder } = require("./razorpayClient");
+const mockProvider = require("./mockPaymentProvider");
 
 function publicPayment(payment) {
   return {
     id: payment.id,
+    provider: payment.provider,
     booking_id: payment.booking_id,
     amount_paise: payment.amount_paise,
     currency: payment.currency,
@@ -19,7 +19,7 @@ function publicPayment(payment) {
 
 async function getPaymentByIdempotencyKey(key) {
   const result = await pool.query(
-    `SELECT id, booking_id, amount_paise, currency, status,
+    `SELECT id, provider, booking_id, amount_paise, currency, status,
             provider_order_id, provider_payment_id, failure_reason,
             idempotency_key, created_at, updated_at
      FROM payments WHERE idempotency_key = $1`,
@@ -49,7 +49,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
       payment: publicPayment(existing),
       checkout: existing.provider_order_id
         ? {
-            key_id: process.env.RAZORPAY_KEY_ID,
+            provider: existing.provider,
             order_id: existing.provider_order_id,
             amount: existing.amount_paise,
             currency: existing.currency,
@@ -123,9 +123,9 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
 
     const inserted = await client.query(
       `INSERT INTO payments
-         (booking_id, amount_paise, currency, status, idempotency_key)
-       VALUES ($1, $2, 'INR', 'INITIATING', $3)
-       RETURNING id, booking_id, amount_paise, currency, status,
+         (booking_id, amount_paise, currency, status, idempotency_key, provider)
+       VALUES ($1, $2, 'INR', 'INITIATING', $3, 'mock')
+       RETURNING id, provider, booking_id, amount_paise, currency, status,
                  provider_order_id, provider_payment_id, failure_reason,
                  idempotency_key, created_at, updated_at`,
       [bookingId, booking.price_paise, idempotencyKey]
@@ -147,7 +147,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
           payment: publicPayment(replay),
           checkout: replay.provider_order_id
             ? {
-                key_id: process.env.RAZORPAY_KEY_ID,
+                provider: replay.provider,
                 order_id: replay.provider_order_id,
                 amount: replay.amount_paise,
                 currency: replay.currency,
@@ -162,19 +162,18 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
     client.release();
   }
 
-  // Network calls are deliberately outside the DB transaction.
+  // Provider interaction stays outside the transaction; mock creation uses no network.
   try {
-    const order = await createRazorpayOrder({
+    const order = await mockProvider.createOrder({
       amountPaise: payment.amount_paise,
-      receipt: `booking-${bookingId}-payment-${payment.id}`,
-      notes: { booking_id: String(bookingId), local_payment_id: String(payment.id) },
+      currency: payment.currency,
     });
 
     const updated = await pool.query(
       `UPDATE payments
        SET provider_order_id = $2, status = 'PENDING', updated_at = clock_timestamp()
        WHERE id = $1 AND status = 'INITIATING'
-       RETURNING id, booking_id, amount_paise, currency, status,
+       RETURNING id, provider, booking_id, amount_paise, currency, status,
                  provider_order_id, provider_payment_id, failure_reason,
                  idempotency_key, created_at, updated_at`,
       [payment.id, order.id]
@@ -183,7 +182,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
     return {
       outcome: "created",
       payment: publicPayment(updated.rows[0]),
-      checkout: { key_id: order.keyId, order_id: order.id, amount: order.amount, currency: order.currency },
+      checkout: { provider: "mock", order_id: order.id, amount: order.amount, currency: order.currency },
     };
   } catch (error) {
     await pool.query(
@@ -201,7 +200,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
 
 async function getPayment(paymentId) {
   const result = await pool.query(
-    `SELECT id, booking_id, amount_paise, currency, status,
+    `SELECT id, provider, booking_id, amount_paise, currency, status,
             provider_order_id, provider_payment_id, failure_reason,
             created_at, updated_at
      FROM payments WHERE id = $1`,
@@ -210,8 +209,7 @@ async function getPayment(paymentId) {
   return result.rows[0] ? publicPayment(result.rows[0]) : null;
 }
 
-async function processRazorpayWebhook({ eventId, eventType, payload }) {
-  const entity = payload?.payload?.payment?.entity;
+async function processPaymentEvent({ eventId, eventType, entity }) {
   if (!entity?.order_id || !entity?.id) {
     return { outcome: "unsupported_event" };
   }
@@ -226,7 +224,7 @@ async function processRazorpayWebhook({ eventId, eventType, payload }) {
     `SELECT p.id, p.booking_id, b.seat_id
      FROM payments p
      JOIN bookings b ON b.id = p.booking_id
-     WHERE p.provider_order_id = $1`,
+     WHERE p.provider_order_id = $1 AND p.provider = 'mock'`,
     [entity.order_id]
   );
 
@@ -380,6 +378,53 @@ async function processRazorpayWebhook({ eventId, eventType, payload }) {
   }
 }
 
+// Both HTTP webhooks and local simulation enter through this verification boundary.
+async function receivePaymentEvent({ rawBody, signature }) {
+  const secret = process.env.MOCK_PAYMENT_WEBHOOK_SECRET;
+  if (!secret) return { outcome: "not_configured" };
+  if (!mockProvider.verifySignature(rawBody, signature, secret)) {
+    return { outcome: "invalid_signature" };
+  }
+  let event;
+  try { event = JSON.parse(rawBody.toString("utf8")); }
+  catch { return { outcome: "invalid_event" }; }
+  const entity = event?.payment;
+  const validId = (value, max) => typeof value === "string" && value.length > 0 && value.length <= max;
+  if (!validId(event?.id, 255) ||
+      !["payment.captured", "payment.failed"].includes(event?.type) ||
+      !validId(entity?.id, 100) || !validId(entity?.order_id, 100) ||
+      !Number.isSafeInteger(entity?.amount) || entity.amount <= 0 ||
+      typeof entity?.currency !== "string" || entity.currency.length !== 3 ||
+      (entity.error_description !== undefined && typeof entity.error_description !== "string")) {
+    return { outcome: "invalid_event" };
+  }
+  return processPaymentEvent({ eventId: event.id, eventType: event.type, entity });
+}
+
+async function simulatePaymentOutcome({ paymentId, outcome, token }) {
+  if (process.env.NODE_ENV === "production" || process.env.MOCK_PAYMENT_SIMULATION_ENABLED !== "true") {
+    return { outcome: "simulation_disabled" };
+  }
+  if (!process.env.MOCK_PAYMENT_SIMULATION_TOKEN || !process.env.MOCK_PAYMENT_WEBHOOK_SECRET) {
+    return { outcome: "not_configured" };
+  }
+  if (!mockProvider.verifySimulationToken(token, process.env.MOCK_PAYMENT_SIMULATION_TOKEN)) {
+    return { outcome: "unauthorized" };
+  }
+  if (!["SUCCESS", "FAILURE"].includes(outcome)) return { outcome: "invalid_outcome" };
+  const result = await pool.query("SELECT * FROM payments WHERE id = $1 AND provider = 'mock'", [paymentId]);
+  const payment = result.rows[0];
+  if (!payment) return { outcome: "not_found" };
+  if (!payment.provider_order_id) return { outcome: "order_not_ready" };
+  const notification = mockProvider.createOutcomeEvent({
+    order: { id: payment.provider_order_id, amount: payment.amount_paise, currency: payment.currency },
+    outcome,
+    secret: process.env.MOCK_PAYMENT_WEBHOOK_SECRET,
+  });
+  const processed = await receivePaymentEvent(notification);
+  return { ...processed, event_id: notification.event.id };
+}
+
 async function getPaymentsRequiringRefund({ limit = 100 } = {}) {
   const safeLimit = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 500)) : 100;
   const result = await pool.query(
@@ -397,6 +442,7 @@ async function getPaymentsRequiringRefund({ limit = 100 } = {}) {
 module.exports = {
   createPaymentIntent,
   getPayment,
-  processRazorpayWebhook,
+  receivePaymentEvent,
+  simulatePaymentOutcome,
   getPaymentsRequiringRefund,
 };

@@ -1,122 +1,168 @@
-## Setup
+# Ticket Booking Backend Simulation Platform
 
-**Run migrations before tests.** The test database must have the event-pricing and payment tables/columns before `npm test`:
-
-```powershell
-npm install
-npm run migrate:dev
-npm run migrate:test
-npm test
-```
-
-`migrate:test` is guarded to target only `ticket_booking_test`. If `npm test` reports that `events.price_paise` does not exist, the latest migration has not been applied to the database configured by `.env.test`.
-
-# Ticket Booking Backend — lifecycle + Razorpay test-mode payments
-
-This project is a learning/portfolio backend built with Node.js, Express, PostgreSQL, and Jest. It demonstrates seat holds, row-level locking, transaction-safe booking transitions, payment idempotency, verified payment webhooks, and duplicate-webhook protection.
-
-## Important safety note
-
-The deliverable intentionally excludes `.env`, `.env.test`, and `node_modules`. Do not copy credentials into source control or share them. Copy your local environment files into this project folder privately. Use Razorpay **test-mode** credentials only.
+Node.js, Express, PostgreSQL, and Jest backend demonstrating concurrent seat holds,
+transactional booking transitions, idempotent payments, and verified payment events.
+Payments use a local mock provider. No external gateway requests or money transfers occur.
 
 ## Setup (Windows PowerShell)
 
-1. Extract this ZIP into a new folder, for example `ticket-booking-backend-updated`.
-2. Copy your existing local `.env` and `.env.test` into this folder. Keep both files private.
-3. Ensure `.env` points to `ticket_booking` and `.env.test` points to `ticket_booking_test`.
-4. Ensure the test env contains:
-   - `RAZORPAY_KEY_ID=rzp_test_...`
-   - `RAZORPAY_WEBHOOK_SECRET=...`
-   `RAZORPAY_KEY_SECRET` is required in `.env` for creating provider orders. Webhook tests use a test-only secret configured in the test file.
-5. Install packages:
-   ```powershell
-   npm install
-   ```
-6. Apply migrations to the development database:
-   ```powershell
-   npm run migrate:dev
-   ```
-7. Apply migrations to the dedicated test database:
-   ```powershell
-   npm run migrate:test
-   ```
-   The test migration script refuses to run unless `PGDATABASE=ticket_booking_test`.
-8. Run the automated test suite:
-   ```powershell
-   npm test
-   ```
-9. Start the app and expiration worker:
-   ```powershell
-   npm run dev
-   ```
+Install dependencies with `npm install`. Copy `.env.example` to `.env` and
+`.env.test.example` to `.env.test`; supply local PostgreSQL credentials privately.
+Create the databases `ticket_booking` and `ticket_booking_test` first.
+Never point tests at the development database: integration tests insert and delete fixtures.
 
-Do not run tests until the new migrations have been applied to `ticket_booking_test`. Never point tests at the development database.
+```powershell
+npm run migrate:dev
+npm run migrate:test
+npm test
+npm run dev
+```
 
-## Environment variables
+`migrate:test` and the Jest setup require `PGDATABASE=ticket_booking_test`.
+The test runner uses the real PostgreSQL database, the real mock provider, and signed events;
+it does not mock the database or call an external gateway. Payment tests set test-only
+mock secrets in the test process. Run just those tests with:
 
-`.env.example` and `.env.test.example` are templates, not credentials. Use the actual local `.env` / `.env.test` files.
+```powershell
+npm test -- --runTestsByPath tests/payment.test.js
+```
 
-- `RAZORPAY_KEY_ID`: Razorpay test-mode key ID.
-- `RAZORPAY_KEY_SECRET`: secret for server-to-server order creation. Never send this to a browser.
-- `RAZORPAY_WEBHOOK_SECRET`: the secret configured for the Razorpay webhook endpoint.
-- `DEFAULT_TICKET_PRICE_PAISE`: fallback price for new events when `price_paise` is omitted (10000 = ₹100).
-- `HOLD_EXPIRATION_INTERVAL_MS`: worker polling interval; defaults to 15000.
-- `HOLD_EXPIRATION_BATCH_SIZE`: max candidate seats per scan; defaults to 100.
+## Configuration
 
-## API endpoints
+- PostgreSQL: `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`; optional
+  `DATABASE_URL` for development, targeting the same database as `PGDATABASE`.
+- `PORT`: defaults to 3000.
+- `MOCK_PAYMENT_WEBHOOK_SECRET`: locally generated secret for HMAC-SHA256 events.
+- `MOCK_PAYMENT_SIMULATION_ENABLED`: explicitly set to `true` to enable the testing endpoint.
+  Defaults to disabled. It remains disabled when `NODE_ENV=production`, even if set to true.
+- `MOCK_PAYMENT_SIMULATION_TOKEN`: separate locally generated token required by the testing
+  endpoint. Do not reuse the webhook secret or commit actual values.
+- `DEFAULT_TICKET_PRICE_PAISE`: default event price (10000 = INR 100).
+- `HOLD_EXPIRATION_INTERVAL_MS`: worker interval, default 15000.
+- `HOLD_EXPIRATION_BATCH_SIZE`: worker batch size, default 100.
 
-### Events and holds
-- `POST /events` — create an event and its seats. Provide `name`, `venue`, `starts_at`, `capacity`; `price_paise` is optional and defaults to `DEFAULT_TICKET_PRICE_PAISE`.
-- `GET /events` — list events and prices.
-- `POST /seats/:seatId/hold` — create a five-minute hold with `{ "user_email": "person@example.com" }`.
-- `GET /bookings/:bookingId` — retrieve booking and event/seat details.
-- `POST /bookings/:bookingId/cancel` — cancel a pending hold. Confirmed bookings cannot be cancelled until a refund/cancellation policy is implemented.
+Generate each local secret separately, for example with
+`node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`.
+The `replace_me` entries in the templates must be replaced before use.
 
-### Payments
-- `POST /payments/bookings/:bookingId/payments`
-  - Required header: `Idempotency-Key: a-unique-key-for-this-action` (8–255 chars, letters/numbers/`.`/`_`/`:`/`-`).
-  - Creates a Razorpay order for the event's server-stored price, provided the booking hold is still valid.
-  - Returns `payment` plus `checkout` fields (`key_id`, `order_id`, `amount`, `currency`) needed by a frontend.
-  - Retrying the same logical request must reuse the same idempotency key. A new key is appropriate only for a genuinely new attempt after a failed attempt.
-- `GET /payments/:paymentId` — read the local payment state.
-- `POST /payments/webhooks/razorpay` — configure this URL in the Razorpay dashboard for `payment.captured` and `payment.failed`.
+## API
 
-The backend does **not** trust a browser's success redirect as proof of payment. Only a signature-verified webhook can confirm a booking. The webhook compares provider order, amount, and currency to the stored payment record.
+- `POST /events`: create seats and an event with `name`, `venue`, `starts_at`, `capacity`,
+  and optional `price_paise`.
+- `GET /events`: list events and prices.
+- `POST /seats/:seatId/hold`: hold a seat with `{ "user_email": "person@example.com" }`.
+- `GET /bookings/:bookingId`: retrieve a booking.
+- `POST /bookings/:bookingId/cancel`: cancel a pending booking and release its seat.
+- `POST /payments/bookings/:bookingId/payments`: create a pending mock order using the
+  database price. Requires `Idempotency-Key` (8–255 letters/numbers/`.`/`_`/`:`/`-`).
+  Returns `payment` and `checkout: { provider, order_id, amount, currency }`.
+  The legacy response name `checkout` is retained for compatibility; no checkout UI is required.
+  Returns 201 for a new order, 200 for an existing attempt, or 202 while it is initiating.
+  Reuse the same key for retries of the same action; use a new key after a failed attempt.
+- `GET /payments/:paymentId`: retrieve payment status.
+- `POST /payments/:paymentId/simulate`: **simulation/testing only**. Requires
+  `x-mock-simulation-token` and `{ "outcome": "SUCCESS" }` or `{ "outcome": "FAILURE" }`.
+  The service loads the stored order, amount, and currency; callers cannot supply them or
+  a booking state. A signed event is generated and processed through the normal verifier.
+  Returns 404 when disabled/in production, 401 for a bad token, 400 for an invalid outcome,
+  and 503 when required mock configuration is missing.
+- `POST /payments/webhooks/mock`: receives signed mock events using `x-mock-signature`.
 
-## Lifecycle and states
+### Create and resolve a payment
 
-- Seat: `AVAILABLE -> HELD -> BOOKED`; an expired/cancelled hold returns to `AVAILABLE`.
+Enable simulation and set both secrets in `.env`, then start the app. Use the IDs returned
+by event creation and the hold endpoint. For an existing pending booking:
+
+```powershell
+$base = "http://localhost:3000"
+$bookingId = 1 # Replace with the booking returned by the hold endpoint.
+$created = Invoke-RestMethod -Method Post -Uri "$base/payments/bookings/$bookingId/payments" -Headers @{ "Idempotency-Key" = "demo-payment-0001" }
+$paymentId = $created.payment.id
+# Set this variable to the same private token configured in the server's .env.
+$simulationToken = "<your-local-simulation-token>"
+Invoke-RestMethod -Method Post -Uri "$base/payments/$paymentId/simulate" -Headers @{ "x-mock-simulation-token" = $simulationToken } -ContentType "application/json" -Body '{"outcome":"SUCCESS"}'
+Invoke-RestMethod -Uri "$base/payments/$paymentId"
+```
+
+For a failure, create another pending booking/payment and send `{"outcome":"FAILURE"}`
+instead. Its booking remains pending and its seat stays held until cancellation/expiration.
+Order creation alone never confirms a booking. Simulation responses contain the processing
+`outcome` and generated `event_id`. They wait for the local event transaction to finish;
+there is no background event scheduler in this task.
+
+### Signed event contract
+
+```json
+{
+  "id": "mock_event_unique-id",
+  "type": "payment.captured",
+  "payment": {
+    "id": "mock_payment_unique-id",
+    "order_id": "mock_order_existing-order-id",
+    "amount": 10000,
+    "currency": "INR"
+  }
+}
+```
+
+Failure events use `payment.failed` and may include `payment.error_description`.
+The hex `x-mock-signature` is HMAC-SHA256 over the **exact JSON bytes**, including the event
+ID, using `MOCK_PAYMENT_WEBHOOK_SECRET`. `services/mockPaymentProvider.js` exports
+`createOutcomeEvent({ order: { id, amount, currency }, outcome, secret })`, returning
+`event`, `rawBody`, and `signature`; external test drivers can send those bytes unchanged
+with `Content-Type: application/json`. Replaying the same bytes demonstrates duplicate
+protection. No request is sent by the provider itself.
+
+Invalid signatures/events return 400; unknown orders return 503 so delivery can be retried.
+Accepted events return 200 with `received: true` and a processing outcome. Amount/currency
+mismatches return `payment_mismatch`, record a review reason, and leave statuses unchanged.
+Duplicate IDs return `duplicate_event`; a new capture notification for an already completed
+payment returns `already_processed`. Failed notifications cannot downgrade a successful capture.
+
+## Lifecycle and safeguards
+
+- Seat: `AVAILABLE -> HELD -> BOOKED`; cancellation/expiration releases the hold.
 - Booking: `PENDING -> CONFIRMED`, or `PENDING -> EXPIRED/CANCELLED`.
-- Payment: `INITIATING -> PENDING -> SUCCEEDED/FAILED`; a captured payment for an expired/cancelled booking becomes `REFUND_REQUIRED`.
-- A `REFUND_REQUIRED` payment is not automatically refunded. It appears in the manual review queue:
-  ```powershell
-  npm run payments:refund-queue
-  ```
-  This command only lists payments; it does not initiate refunds.
+- Payment: `INITIATING -> PENDING -> SUCCEEDED/FAILED`.
+- A verified capture after expiration/cancellation becomes `REFUND_REQUIRED` without
+  confirming the booking or claiming a seat held by someone else.
 
-The expiration worker runs in `index.js`, not `server.js`, so tests that import the Express app do not start background intervals. It scans batches and rechecks each candidate under a row lock.
+Order creation and outcome generation are separate operations. The provider has no database
+access. Payment orchestration stays in `paymentService.js`: signature verification, strict
+payload validation, correlation by mock provider/order, and amount/currency comparison precede
+confirmation. Transactions lock seat, booking, then payment. Unique idempotency keys,
+provider references, event IDs, and the active-attempt partial index remain in force.
+Event deduplication and state transitions commit in the same transaction.
 
-## Test coverage
+`index.js` starts the expiration worker; importing `server.js` in tests does not start it.
+`npm run payments:refund-queue` lists payments requiring review. It issues no refund.
 
-The tests use the real PostgreSQL test database. Razorpay order creation is mocked; no real provider API request is made by the tests. Webhook signature generation and database transitions are tested locally.
+## Migration and compatibility
 
-The test suite should cover:
-- Hold creation and competing requests.
-- Confirmation, expiration, cancellation, and invalid state transitions.
-- Payment order creation and idempotent retries.
-- Signed webhook processing, duplicate event IDs, and late payment requiring refund review.
+Apply `1792000000000_default-mock-payment-provider.js` before using the updated backend.
+It changes only `payments.provider`'s default to `mock`; new application inserts also set
+that value explicitly. No tables, records, references, constraints, or indexes are removed.
+Historical migrations remain unchanged. Historical provider labels and payment IDs remain
+intact and readable, but legacy orders cannot receive mock events or simulated outcomes.
+Existing unresolved legacy attempts may block a new attempt under the unchanged unique index;
+review those records explicitly rather than relabeling them as mock orders.
+The previous provider-specific webhook URL and checkout key fields are removed.
+Rolling this migration down restores the historical default without relabeling mock records.
+Historical migration/rollback literals are the only remaining references to the old provider.
 
-Actual test results must be obtained on your machine after migrations. This ZIP has not been run against your local PostgreSQL instance from this environment.
+## Limitations and next work
 
-## Design limitations (intentional)
+- No user authentication or booking ownership checks exist yet. Run in a controlled local
+  environment. The simulation token protects the test trigger, not the other existing APIs.
+- No frontend, simulation engine, broker, delayed delivery, automatic retry, probability
+  controls, provider timeout, or refund execution is implemented.
+- A process crash between payment insertion and order persistence can leave an `INITIATING`
+  attempt. Reconciliation of stale attempts remains future work.
+- Existing consistency defect: if an attempt fails, a new active attempt starts, and a
+  capture then arrives for the failed attempt, the active-attempt unique index rejects
+  that transition. The event transaction rolls back and delivery returns 500. Correcting
+  this requires an explicit policy for competing attempts and capture/refund accounting;
+  weakening the unique index is not a solution. Advanced out-of-order handling is deferred.
 
-- No user authentication/authorization is implemented yet. These endpoints are for a controlled learning environment; add authentication and ownership checks before any public deployment.
-- No frontend/checkout page is included. The payment endpoint returns the fields a frontend needs to launch Razorpay Checkout.
-- No automatic refund API is called. Late captures are surfaced for review rather than risking an incorrect refund.
-- Provider order creation is a network operation outside the database transaction. A process/network failure at that boundary can leave an orphan provider order or an `INITIATING` local attempt; a production system should add a reconciliation process for stale attempts and provider-side order/payment lookups.
-- A payment can be captured after a hold expires. Such a payment is flagged `REFUND_REQUIRED`; the seat is not silently re-booked.
-- This is a single-service implementation. Docker, CI, load testing, and production-grade observability come later.
-
-## Useful concurrency guarantee
-
-The seat row is locked before booking state changes. The transaction commits booking + seat transitions together. The database's partial unique indexes also prevent more than one pending booking per seat and more than one active payment attempt per booking. These safeguards complement each other; application-level checks alone are not sufficient.
+Recommended next task: design and test payment reconciliation and competing-attempt handling
+before adding configurable delays, duplicate delivery scheduling, or ambiguous outcomes.

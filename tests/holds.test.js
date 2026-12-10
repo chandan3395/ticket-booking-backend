@@ -1,4 +1,3 @@
-
 const request = require("supertest");
 const app = require("../server");
 const pool = require("../db");
@@ -18,12 +17,7 @@ describe("Seat hold integration tests", () => {
         `INSERT INTO events (name, venue, starts_at, capacity)
          VALUES ($1, $2, $3, $4)
          RETURNING id`,
-        [
-          "Automated Test Event",
-          "Test Venue",
-          "2027-01-15T10:00:00Z",
-          1,
-        ]
+        ["Automated Test Event", "Test Venue", "2027-01-15T10:00:00Z", 1],
       );
 
       eventId = eventResult.rows[0].id;
@@ -32,7 +26,7 @@ describe("Seat hold integration tests", () => {
         `INSERT INTO seats (event_id, seat_number)
          VALUES ($1, $2)
          RETURNING id`,
-        [eventId, "TEST-S1"]
+        [eventId, "TEST-S1"],
       );
 
       seatId = seatResult.rows[0].id;
@@ -49,17 +43,11 @@ describe("Seat hold integration tests", () => {
   // Remove dependent bookings before deleting the event.
   afterEach(async () => {
     if (seatId) {
-      await pool.query(
-        "DELETE FROM bookings WHERE seat_id = $1",
-        [seatId]
-      );
+      await pool.query("DELETE FROM bookings WHERE seat_id = $1", [seatId]);
     }
 
     if (eventId) {
-      await pool.query(
-        "DELETE FROM events WHERE id = $1",
-        [eventId]
-      );
+      await pool.query("DELETE FROM events WHERE id = $1", [eventId]);
     }
 
     eventId = undefined;
@@ -83,18 +71,20 @@ describe("Seat hold integration tests", () => {
        FROM seats s
        JOIN bookings b ON b.seat_id = s.id
        WHERE s.id = $1`,
-      [seatId]
+      [seatId],
     );
 
     expect(result.rows).toHaveLength(1);
     expect(result.rows[0].seat_status).toBe("HELD");
     expect(result.rows[0].booking_status).toBe("PENDING");
 
-    expect(new Date(result.rows[0].seat_expiry).getTime())
-      .toBe(new Date(result.rows[0].booking_expiry).getTime());
+    expect(new Date(result.rows[0].seat_expiry).getTime()).toBe(
+      new Date(result.rows[0].booking_expiry).getTime(),
+    );
 
-    expect(new Date(result.rows[0].seat_expiry).getTime())
-      .toBeGreaterThan(Date.now());
+    expect(new Date(result.rows[0].seat_expiry).getTime()).toBeGreaterThan(
+      Date.now(),
+    );
   });
 
   test("rejects a second hold while the first hold is active", async () => {
@@ -115,7 +105,7 @@ describe("Seat hold integration tests", () => {
        FROM bookings
        WHERE seat_id = $1
        ORDER BY id`,
-      [seatId]
+      [seatId],
     );
 
     expect(result.rows).toHaveLength(1);
@@ -153,7 +143,7 @@ describe("Seat hold integration tests", () => {
         .send({ user_email: "user@example.com" });
 
       expect(response.statusCode).toBe(400);
-    }
+    },
   );
 
   test("reclaims an expired hold and expires the previous booking", async () => {
@@ -169,14 +159,14 @@ describe("Seat hold integration tests", () => {
       `UPDATE seats
        SET hold_expires_at = clock_timestamp() - INTERVAL '1 minute'
        WHERE id = $1`,
-      [seatId]
+      [seatId],
     );
 
     await pool.query(
       `UPDATE bookings
        SET hold_expires_at = clock_timestamp() - INTERVAL '1 minute'
        WHERE seat_id = $1 AND status = 'PENDING'`,
-      [seatId]
+      [seatId],
     );
 
     const second = await request(app)
@@ -191,7 +181,7 @@ describe("Seat hold integration tests", () => {
        FROM bookings
        WHERE seat_id = $1
        ORDER BY id`,
-      [seatId]
+      [seatId],
     );
 
     expect(result.rows).toHaveLength(2);
@@ -208,16 +198,16 @@ describe("Seat hold integration tests", () => {
       Array.from({ length: requestCount }, (_, index) =>
         request(app)
           .post(`/seats/${seatId}/hold`)
-          .send({ user_email: `concurrent${index}@example.com` })
-      )
+          .send({ user_email: `concurrent${index}@example.com` }),
+      ),
     );
 
     const successes = responses.filter(
-      (response) => response.statusCode === 201
+      (response) => response.statusCode === 201,
     );
 
     const conflicts = responses.filter(
-      (response) => response.statusCode === 409
+      (response) => response.statusCode === 409,
     );
 
     expect(successes).toHaveLength(1);
@@ -233,11 +223,51 @@ describe("Seat hold integration tests", () => {
        LEFT JOIN bookings b ON b.seat_id = s.id
        WHERE s.id = $1
        GROUP BY s.id, s.status`,
-      [seatId]
+      [seatId],
     );
 
     expect(result.rows).toHaveLength(1);
     expect(result.rows[0].seat_status).toBe("HELD");
     expect(Number(result.rows[0].active_bookings)).toBe(1);
+  });
+
+  test("repairs an expired pending booking when the seat is AVAILABLE", async () => {
+    // Create the stale booking directly in the database.
+    await pool.query(
+      `INSERT INTO bookings
+       (seat_id, user_email, status, hold_expires_at)
+     VALUES (
+       $1,
+       $2,
+       'PENDING',
+       clock_timestamp() - INTERVAL '1 minute'
+     )`,
+      [seatId, "stale@example.com"],
+    );
+
+    const response = await request(app)
+      .post(`/seats/${seatId}/hold`)
+      .send({ user_email: "new-user@example.com" });
+
+    expect(response.statusCode).toBe(201);
+
+    const result = await pool.query(
+      `SELECT s.status AS seat_status,
+            b.user_email,
+            b.status AS booking_status
+     FROM seats s
+     JOIN bookings b ON b.seat_id = s.id
+     WHERE s.id = $1
+     ORDER BY b.id`,
+      [seatId],
+    );
+
+    expect(result.rows).toHaveLength(2);
+
+    expect(result.rows[0].booking_status).toBe("EXPIRED");
+    expect(result.rows[1].booking_status).toBe("PENDING");
+
+    expect(result.rows[1].user_email).toBe("new-user@example.com");
+    expect(result.rows[1].seat_status).toBe("HELD");
   });
 });

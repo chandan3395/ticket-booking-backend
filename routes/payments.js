@@ -1,11 +1,10 @@
 const express = require("express");
-const crypto = require("node:crypto");
 const {
   createPaymentIntent,
   getPayment,
-  processRazorpayWebhook,
+  receivePaymentEvent,
+  simulatePaymentOutcome,
 } = require("../services/paymentService");
-const { verifyWebhookSignature } = require("../services/razorpayClient");
 
 const router = express.Router();
 
@@ -14,42 +13,48 @@ function parsePositiveId(value) {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-router.post("/webhooks/razorpay", async (req, res) => {
-  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
-  if (!secret) {
-    return res.status(503).json({ error: "Payment webhook is not configured" });
-  }
+function eventResponse(res, result) {
+  const errors = {
+    not_configured: [503, "Mock payment configuration is missing"],
+    invalid_signature: [400, "Invalid webhook signature"],
+    invalid_event: [400, "Invalid mock payment event"],
+    unknown_order: [503, "Payment order not yet available"],
+    simulation_disabled: [404, "Simulation endpoint is disabled"],
+    unauthorized: [401, "Invalid simulation token"],
+    invalid_outcome: [400, "Outcome must be SUCCESS or FAILURE"],
+    not_found: [404, "Mock payment not found"],
+    order_not_ready: [409, "Payment order is not ready"],
+  };
+  const error = errors[result.outcome];
+  if (error) return res.status(error[0]).json({ error: error[1] });
+  return res.status(200).json({ received: true, ...result });
+}
 
-  const signature = req.get("x-razorpay-signature");
-  if (!verifyWebhookSignature(req.rawBody, signature, secret)) {
-    return res.status(400).json({ error: "Invalid webhook signature" });
-  }
-
-  const eventType = req.body?.event;
-  const eventId =
-    req.get("x-razorpay-event-id") ||
-    crypto.createHash("sha256").update(req.rawBody).digest("hex");
-
+router.post("/webhooks/mock", async (req, res) => {
   try {
-    const result = await processRazorpayWebhook({
-      eventId,
-      eventType,
-      payload: req.body,
-    });
-
-    if (result.outcome === "unknown_order") {
-      // Ask Razorpay to retry; a local order write may still be finishing.
-      return res.status(503).json({ error: "Payment order not yet available" });
-    }
-
-    if (result.outcome === "payment_mismatch") {
-      console.error("Razorpay webhook mismatch; payment requires review", eventId);
-    }
-
-    return res.status(200).json({ received: true, outcome: result.outcome });
+    return eventResponse(res, await receivePaymentEvent({
+      rawBody: req.rawBody,
+      signature: req.get("x-mock-signature"),
+    }));
   } catch (error) {
-    console.error("Razorpay webhook processing failed:", error.message);
+    console.error("Mock webhook processing failed:", error.message);
     return res.status(500).json({ error: "Webhook processing failed" });
+  }
+});
+
+// Testing/simulation only. The service enforces the production and token guards.
+router.post("/:paymentId/simulate", async (req, res) => {
+  const paymentId = parsePositiveId(req.params.paymentId);
+  if (!paymentId) return res.status(400).json({ error: "Invalid payment ID" });
+  try {
+    return eventResponse(res, await simulatePaymentOutcome({
+      paymentId,
+      outcome: req.body?.outcome,
+      token: req.get("x-mock-simulation-token"),
+    }));
+  } catch (error) {
+    console.error("Mock simulation failed:", error.message);
+    return res.status(500).json({ error: "Mock simulation failed" });
   }
 });
 

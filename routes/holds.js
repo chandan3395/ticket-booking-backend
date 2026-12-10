@@ -30,7 +30,7 @@ router.post("/:seatId/hold", async (req, res) => {
        FROM seats
        WHERE id = $1
        FOR UPDATE`,
-      [seatId]
+      [seatId],
     );
 
     if (seatResult.rowCount === 0) {
@@ -40,9 +40,7 @@ router.post("/:seatId/hold", async (req, res) => {
 
     const seat = seatResult.rows[0];
 
-   const nowResult = await client.query(
-    "SELECT clock_timestamp() AS now"
-    );
+    const nowResult = await client.query("SELECT clock_timestamp() AS now");
     const now = nowResult.rows[0].now;
 
     if (seat.status === "BOOKED") {
@@ -58,20 +56,45 @@ router.post("/:seatId/hold", async (req, res) => {
       return res.status(409).json({ error: "Seat is already held" });
     }
 
-    if (seat.status === "HELD") {
+    // Lock the pending booking after locking the seat.
+    // Maintain the consistent lock order: seat -> booking.
+    const pendingBookingResult = await client.query(
+      `SELECT id, hold_expires_at
+   FROM bookings
+   WHERE seat_id = $1
+     AND status = 'PENDING'
+   FOR UPDATE`,
+      [seatId],
+    );
+
+    if (pendingBookingResult.rowCount > 0) {
+      const pendingBooking = pendingBookingResult.rows[0];
+
+      // A pending booking with a future expiry must not be overwritten.
+      if (
+        !pendingBooking.hold_expires_at ||
+        new Date(pendingBooking.hold_expires_at) > new Date(now)
+      ) {
+        await client.query("ROLLBACK");
+
+        return res.status(409).json({
+          error: "Seat has an inconsistent booking state",
+        });
+      }
+
+      // Expire the stale booking before creating a new one.
       await client.query(
         `UPDATE bookings
-         SET status = 'EXPIRED'
-         WHERE seat_id = $1 AND status = 'PENDING'`,
-        [seatId]
+     SET status = 'EXPIRED'
+     WHERE id = $1 AND status = 'PENDING'`,
+        [pendingBooking.id],
       );
     }
-
     const bookingResult = await client.query(
       `INSERT INTO bookings (seat_id, user_email, status, hold_expires_at)
        VALUES ($1, $2, 'PENDING', clock_timestamp() + INTERVAL '5 minutes')
        RETURNING id, seat_id, user_email, status, hold_expires_at`,
-      [seatId, user_email.trim()]
+      [seatId, user_email.trim()],
     );
 
     const booking = bookingResult.rows[0];
@@ -80,7 +103,7 @@ router.post("/:seatId/hold", async (req, res) => {
       `UPDATE seats
        SET status = 'HELD', hold_expires_at = $2
        WHERE id = $1`,
-      [seatId, booking.hold_expires_at]
+      [seatId, booking.hold_expires_at],
     );
 
     await client.query("COMMIT");
