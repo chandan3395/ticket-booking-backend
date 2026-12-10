@@ -33,6 +33,7 @@ async function shutdown(signal) {
   console.log(`Received ${signal}; shutting down...`);
 
   if (app.locals.simulationEngine) await app.locals.simulationEngine.shutdown();
+  if (app.locals.eventStream) await app.locals.eventStream.shutdown();
   await stopHoldExpirationWorker();
 
   if (!server) return;

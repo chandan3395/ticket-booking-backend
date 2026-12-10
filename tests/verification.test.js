@@ -151,7 +151,11 @@ describe('Persisted-state correctness verification',()=>{
   test('reverification is append-only and does not mutate application or recording data',async()=>{
     const run=await fixture(),before=await readSnapshot(run.id);
     const a=await verification.verify(run.id),b=await verification.verify(run.id),after=await readSnapshot(run.id);
-    delete before.snapshot_at;delete after.snapshot_at;expect(after).toEqual(before);
+    delete before.snapshot_at;delete after.snapshot_at;
+    // Verification notifications are report metadata committed alongside each report.
+    before.history=before.history.filter(e=>e.source!=='verification');
+    after.history=after.history.filter(e=>e.source!=='verification');
+    expect(after).toEqual(before);
     expect(a.id).not.toBe(b.id);expect(await verification.list(run.id)).toHaveLength(2);
     expect((await verification.get(run.id,a.id)).summary).toEqual(a.summary);
     await expect(pool.query("UPDATE simulation_verifications SET verifier_version=2 WHERE id=$1",[a.id])).rejects.toMatchObject({code:'23514'});

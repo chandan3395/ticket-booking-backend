@@ -338,9 +338,9 @@ order creation -> 202 INITIATING instead of falsely marking FAILED.
 
 ## Remaining work
 
-No frontend, SSE publisher, automatic recovery/refund,
+No frontend, automatic recovery/refund,
 probability/delay controls or browser authentication is present. Outbox rows record committed
-transitions, but their numeric IDs are **not** safe SSE cursors. Hold/event idempotency and full
+transitions; SSE uses separate publication positions on those rows, not their insertion IDs. Hold/event idempotency and full
 service extraction remain future work; existing hold changes are preserved. Legacy internal
 confirmation helpers remain for service tests and are not exposed by HTTP. Restricted database
 roles are recommended but not automatically provisioned. Controls use local tokens, not accounts.
@@ -365,7 +365,8 @@ existing runs. No historical migrations or booking/payment behavior changed in t
 
 Verification is explicit and available for COMPLETED, INTERRUPTED, STOPPED and FAILED runs.
 It reads a PostgreSQL **REPEATABLE READ, READ ONLY** transaction, then inserts a separate report.
-It does not change application data, engine traces, run status or prior reports. Recovery after
+It does not change application data, engine traces, run status or prior reports. A report insert
+now atomically records verification notifications in the existing outbox. Recovery after
 verification cannot rewrite that report's saved snapshot. Repeat verification creates a new UUID.
 
 Using the `$base`, `$control` and `$runId` from the engine example:
@@ -430,3 +431,100 @@ constraint-enforced double-booking prevention, payment mismatches/missing confir
 incorrect user summaries, interruption, isolation, late/superseded captures, duplicate delivery,
 immutable historical attempts and unchanged application/trace records. The report migration
 was applied to test and simulation databases; ordinary development data was not used.
+
+## Live run events (SSE)
+
+Apply `npm run migrate:simulation` before starting the updated simulation server. New migration
+`1792700000000_sse-publication.js` adds publication positions/indexes to the **existing outbox**,
+a per-run publication counter, and transactional verification notification recording. There is
+no second event payload store. Existing historical migrations and booking/payment flows remain.
+
+```powershell
+# Keep open while starting a run from another terminal:
+curl.exe --no-buffer -H "x-simulation-control-token: <your-private-control-token>" "$base/simulation/runs/$runId/stream"
+# Reconnect after the last fully handled durable event:
+curl.exe --no-buffer -H "x-simulation-control-token: <your-private-control-token>" -H "Last-Event-ID: <run-uuid>:42" "$base/simulation/runs/$runId/stream"
+# Current persisted progress, without opening a stream:
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId/progress" -Headers $control
+```
+
+`GET /simulation/runs/:id/stream` returns `text/event-stream`. It uses the existing control
+token and simulation-only restrictions. Never put tokens in query strings. Native browser
+`EventSource` cannot attach this custom header: a future frontend needs a fetch-based SSE reader
+or a separately designed session-auth flow. No browser authentication or frontend is added here.
+
+The first frame is `RUN_SNAPSHOT` with no event ID. It includes `id`, `status`, `started_at`,
+`finished_at`, `observed_at`, `configured_users`, and persisted counts:
+
+```json
+{
+  "users": {"total":3,"completed":1,"failed":2,"interrupted":0,"running":0,"scheduled":0},
+  "requests": {"dispatched":13,"completed":13,"successful":11,"failed":2,"unresolved":0},
+  "bookings": {"total":1,"confirmed":1,"pending":0,"cancelled":0,"expired":0}
+}
+```
+
+This is an illustrative shape, not a live measurement. `configured_users` comes from saved
+configuration; `users.total` counts actual persisted virtual users (zero before engine admission).
+Counts come from one database statement, not assumed success or copied engine counters.
+`GET /simulation/runs/:id/progress` returns the same shape as `{progress}`. An unresolved request
+can overlap failed transport counts. Snapshot state may be newer than replayed events: treat it
+as a state replacement, not an instruction to increment counters again during replay.
+
+Durable frames have this format:
+
+```text
+id: <run-uuid>:42
+event: REQUEST_COMPLETED
+data: {"event_id":"<run-uuid>:42","type":"REQUEST_COMPLETED","run_id":"<run-uuid>","stream_position":"42","id":"original-outbox-id",...}
+
+```
+
+`data` contains the original outbox identity, source, entity references, transition statuses,
+timestamp and redacted payload. Engine event names are retained, including run/user/request,
+hold/booking/payment, retry and terminal events. Database transition rows without a named engine
+type use `DOMAIN_TRANSITION`. New reports persist `VERIFICATION_COMPLETED` and one
+`VERIFICATION_FINDING` per FAIL/WARNING check, with report/check references; full evidence remains
+available through report APIs. Pre-migration reports remain available through REST and are not
+retroactively assigned notifications. Only persisted notifications are streamed.
+
+**Delivery contract:**
+
+- Event IDs are opaque `<run UUID>:<publication position>` strings. Keep bigint positions as
+  strings. IDs remain stable across connections and process restarts.
+- Ordering is durable **publication order per run**, not insertion-ID, timestamp or global order.
+  A short serialized publisher assigns positions only to visible committed rows; late commits
+  with lower insertion IDs are discovered and assigned later positions without being skipped.
+- No `Last-Event-ID` means replay retained history from the beginning after the snapshot.
+  A valid cursor replays strictly later positions. A malformed/cross-run cursor returns 400;
+  an unavailable/future cursor returns 409. Missing runs return 404, capacity exhaustion 429,
+  and new streams during shutdown 503. Authentication failures retain existing API behavior.
+- Delivery is replayable **at-least-once**, not exactly-once. Persist the last fully handled ID
+  and deduplicate IDs. Snapshot frames and `: heartbeat` comments have no IDs and do not advance
+  the cursor. The stream advertises a 2-second reconnect delay.
+
+One shared non-overlapping poller per app runs only while clients are connected (500 ms between
+completed polls). Publication and replay are bounded to 200 rows per batch, shared where clients
+have the same cursor. No database connection/transaction is held for a client's lifetime.
+Heartbeats are sent after roughly 15 seconds without data. Defaults allow 100 connections/app
+and 20/run. Socket backpressure pauses that client, with a 5-second threshold before disconnect;
+frames/buffering are bounded at 64 KiB. Reconnect can replay missed data. A permanently oversized
+row cannot be streamed and requires REST investigation. Slow clients do not get unbounded queues.
+
+Disconnect removes subscriptions/listeners and the final disconnect cancels polling. Streams
+remain open for terminal runs so later verification is visible. Shutdown closes streams and
+awaits outstanding publication work before the pool closes. Database polling failures close
+affected streams; clients reconnect using their saved cursor. Heartbeats and polling are best
+effort under database load, not latency guarantees. Run access remains local control-token
+access, not per-account authorization; cursor isolation is not a substitute for authentication.
+
+Frontend data APIs now cover run details (`/runs/:id`), progress (`/progress`), users (`/users`),
+paginated request traces (`/requests`), existing inspection history (`/events`), live replay
+(`/stream`) and durable results/checks (`/verifications`). Existing `/events?after=` uses insertion
+IDs for inspection and must not be used as a lossless live cursor. Use SSE IDs for live replay.
+
+SSE delivery verification: `npm test` — **10 suites passed, 140 tests passed, 0 snapshots,
+16.67 seconds**. The 13 added real HTTP/PostgreSQL SSE tests cover initial state, live engine
+events, replay/duplicates, late commits, rollback/concurrent publication, multiple clients,
+isolation/auth, heartbeats/disconnect, terminal runs, shutdown/restart, verification notifications
+and a 450-event backlog across bounded batches. Migration applied to test and simulation DBs.

@@ -5,11 +5,12 @@ const holdRoutes = require("./routes/holds");
 const bookingRoutes = require("./routes/bookings");
 const paymentRoutes = require("./routes/payments");
 
-function createApp({ simulation = pool.runtime.simulation } = {}) {
+function createApp({ simulation = pool.runtime.simulation, streamOptions } = {}) {
   if (simulation && !pool.runtime.simulation && process.env.NODE_ENV !== "test") throw new Error("Simulation requires dedicated profile");
   if (simulation && process.env.NODE_ENV === "production") throw new Error("Simulation is forbidden in production");
   const app = express();
   if (simulation) app.locals.simulationEngine = require("./simulation/engine").createEngine();
+  if (simulation) app.locals.eventStream = require("./simulation/eventStream").createEventStream(streamOptions);
   app.use(async (req,res,next) => {
     req.requestId = require("node:crypto").randomUUID();
     res.set("x-request-id",req.requestId);

@@ -14,7 +14,7 @@ router.use(async (req,res,next) => {
   next();
 });
 router.param("id", (req,res,next,id) => service.uuid(id) ? next() : res.status(400).json({error:"Invalid UUID"}));
-router.get("/capabilities", (req,res) => res.json({ schemaVersion:2, engine:true, verification:true, frontend:false,
+router.get("/capabilities", (req,res) => res.json({ schemaVersion:2, engine:true, verification:true, sse:true, frontend:false,
   runPreparation:true, durableProvider:true, explicitPaymentRecovery:true }));
 router.post("/scenarios", async (req,res) => res.status(201).json({scenario:await service.createScenario(req.body || {})}));
 router.get("/scenarios/:id", async (req,res) => {
@@ -67,6 +67,11 @@ for(const [path,table] of [["users","simulation_users"],["requests","simulation_
   });
 }
 const verification=require('./verificationService');
+router.get('/runs/:id/progress',async(req,res)=>{
+  const progress=await require('./runProgress').getProgress(req.params.id);
+  return progress?res.json({progress}):res.status(404).json({error:'Run not found'});
+});
+router.get('/runs/:id/stream',async(req,res)=>req.app.locals.eventStream.connect(req,res));
 router.post('/runs/:id/verifications',async(req,res)=>{
   const report=await verification.verify(req.params.id);
   return report?res.status(201).json({report}):res.status(404).json({error:'Run not found'});

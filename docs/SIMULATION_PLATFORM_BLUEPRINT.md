@@ -1,14 +1,14 @@
 # Ticket Booking Backend Simulation Platform â€” Implementation Blueprint
 
-Status: foundation, HTTP simulation engine and durable correctness verification implemented. Updated 11 December 2026.
+Status: foundation, HTTP simulation engine, durable verification and replayable SSE implemented. Updated 11 December 2026.
 
-**Section 18 is the current implementation status and supersedes the earlier remaining-work lists.**
+**Section 19 is the current implementation status and supersedes the earlier remaining-work lists.**
 Section 16 records the earlier foundation delivery. Earlier sections preserve the target architecture
 and original inspection; target features are not completion claims.
 
 The platform will create real contention and failures, observe actual backend behavior,
 and verify outcomes against PostgreSQL. It is an educational modular monolith, not a
-commercial ticketing product. The original planning task changed only this document; implementation is detailed in sections 16–18.
+commercial ticketing product. The original planning task changed only this document; implementation is detailed in sections 16–19.
 
 ## 1. Review scope and current baseline
 
@@ -1223,3 +1223,146 @@ still are not safe lossless SSE cursors. Advanced provider fault controls, durab
 resume, browser authentication, report retention/archival, and durable verifier infrastructure-error
 attempt logs remain separate tasks. Reports are explicit historical checks, not continuous
 monitoring, automatic repair or a tamper-proof audit against privileged database administrators.
+
+## 19. Replayable SSE delivery (11 December 2026)
+
+SSE is implemented without adding a frontend, Redis, Kafka, WebSockets or another event payload
+store. Existing committed outbox rows are the source of truth. Report insertion now also records
+its notification metadata in that outbox, atomically in the report's transaction. Application
+verification reads remain read-only; booking/payment/hold state machines are unchanged.
+
+### 19.1 Publication ordering and durable cursor
+
+New migration `1792700000000_sse-publication.js` adds nullable `stream_position` to the existing
+`domain_event_outbox`, a unique `(run_id,stream_position)` index, an unpublished-row index,
+and `simulation_event_publication` containing only each run's last position. Published positions
+and their run ownership are immutable. The migration also adds an AFTER INSERT report trigger
+recording VERIFICATION_COMPLETED and FAIL/WARNING VERIFICATION_FINDING references in the outbox.
+No historical migration is rewritten. Downgrade refuses to invalidate durable replay identities.
+
+`simulation/eventPublication.js` serializes short publication transactions per run with a
+transaction-scoped advisory lock and counter lock. It reads at most 200 committed unpublished
+rows, ordered by insertion ID within that visible batch, assigns contiguous positions and commits.
+Statement/lock timeouts bound publication database work. It never assumes that all smaller
+insertion IDs have committed: subsequent scans include every still-unpublished visible row.
+Rollback consumes no position; competing publishers cannot allocate duplicate positions.
+
+The SSE ID is `<run UUID>:<position>`. This establishes stable per-run **publication order**,
+not exact global commit order, historical occurrence order or insertion order. Late low-ID
+commits receive later positions. Reconnect uses strictly greater positions and catches those
+events even when earlier high-ID rows have already been delivered. Existing outbox ID pagination
+remains an inspection API only; it is not upgraded into a falsely lossless live cursor.
+
+Positions are bigint strings on the wire. Treat the composite ID as opaque. A cursor must match
+the requested run and an existing published position; malformed/cross-run cursors return 400,
+unavailable/future cursors return 409. No cursor starts at the beginning of retained history.
+Publication metadata is persistent, so replay survives a stream-service/process restart.
+
+### 19.2 HTTP contract and snapshot
+
+`GET /simulation/runs/:id/stream` requires the existing `x-simulation-control-token` and simulation
+environment checks. It returns `Content-Type: text/event-stream`, disables caching/transforms
+and requests proxy buffering be disabled with `X-Accel-Buffering: no`. A missing run returns
+404; connection capacity returns 429; shutdown admission returns 503.
+
+The first frame is `event: RUN_SNAPSHOT`, without an ID, plus `retry: 2000`. It is a current
+database observation, not a fabricated domain event. `simulation/runProgress.js` uses one SQL
+statement/MVCC snapshot to return run ID/status/start/finish/observation time, configured users,
+and actual persisted user/request/booking counts. These do not trust engine progress counters.
+
+| Group | Fields |
+| --- | --- |
+| `users` | total, completed, failed, interrupted, running, scheduled |
+| `requests` | dispatched, completed, successful, failed, unresolved |
+| `bookings` | total, confirmed, pending, cancelled, expired |
+
+Configured user count may exceed actual users before admission. Interrupted users include stopped
+users, while scheduled/running are separate. Failed requests include non-2xx and observed transport
+failure; missing completion remains unresolved and may overlap failure counts. Counts are observations,
+not correctness-verification verdicts. The same payload is available as `{progress}` from new
+`GET /simulation/runs/:id/progress`.
+
+The snapshot does not advance replay or claim an atomic snapshot/cursor handoff. It can describe
+state newer than replayed historical events. A client should replace displayed state with the
+snapshot, deduplicate event IDs for its timeline, and refresh persisted progress where needed;
+blindly incrementing snapshot counters while replaying history would double-count.
+
+Durable frames contain `id`, named `event` and JSON `data`. Data retains original outbox ID,
+publication position, source, entity/reference fields, statuses, timestamp and bounded internal
+payload; it also includes composite `event_id` and `type`. Engine events retain their names:
+RUN_STARTED, USER_STARTED, REQUEST_DISPATCHED/COMPLETED, HOLD_CREATED, BOOKING_CREATED,
+PAYMENT_INITIATED/SUCCEEDED/FAILED, RETRY_SCHEDULED, USER_COMPLETED/FAILED/STOPPED and run
+terminal events, when those records exist. Unnamed committed database changes use
+DOMAIN_TRANSITION. No lock-acquisition or other synthetic domain events are introduced.
+
+Verification completion carries report ID, outcome/correctness and check totals. Findings carry
+report/check IDs and FAIL/WARNING status; evidence is retrieved through report APIs. The report
+and notification commit together, including rollback behavior. Pre-migration report notifications
+are not backfilled; those historical reports remain accessible through existing REST APIs.
+
+### 19.3 Delivery and resource management
+
+`simulation/eventStream.js` owns one non-overlapping timer per app, enabled only while subscribed
+clients exist. Every completed poll schedules the next after 500 ms; no busy loop or per-client
+database transaction is retained. Each watched run gets one bounded publication pass; replay
+queries fetch at most 200 rows and share results for equal cursors within the tick. Defaults limit
+the app to 100 clients and each run to 20. No unbounded per-client event queue is retained.
+
+Socket backpressure pauses only the affected subscriber until drain; a blocked subscriber is
+disconnected after the 5-second threshold. Frames/buffers are bounded at 64 KiB; an oversized
+persisted row cannot be delivered through this endpoint and requires REST investigation.
+Heartbeats are SSE comments after approximately 15 seconds without data. Comments and snapshots
+have no IDs. Database failures close affected streams without exposing internal error details.
+These timing thresholds are best effort under database/process load, not hard latency promises.
+
+Disconnect removes subscription/drain listeners; the last disconnect cancels the timer. Terminal
+runs remain streamable/open for later verification events. `index.js` drains the engine, shuts
+down the stream service and awaits its current publication work before closing HTTP/database
+resources. New streams are rejected after stream shutdown starts.
+
+Delivery is **replayable at-least-once, not exactly-once**. A client saves its last fully handled
+ID and deduplicates IDs across reconnects. A write accepted by the server is not an application
+acknowledgment; network loss can cause duplicate replay or a partial frame. There is no replay
+retention/pruning policy yet; manually removed cursors receive 409 rather than silent skipping.
+
+Authentication remains a privileged local control token, not multi-user account authorization.
+Cross-run cursors and run-scoped queries prevent accidental mixing; they do not replace auth.
+Native EventSource cannot send the custom header, so a future frontend must use fetch streaming
+or a separately designed session-auth flow. Tokens must never be placed in stream URLs.
+
+### 19.4 Existing frontend data API coverage
+
+Run details, paginated users/requests, inspection events, result summaries and verification reports
+already existed and remain compatible. This task adds only `/stream`, `/progress` and capability
+`sse:true`. Durable results remain under `/verifications`; no duplicate result-management API was
+introduced. README documents response shapes, curl/PowerShell examples, cursors and error codes.
+
+### 19.5 Validation and remaining work
+
+The new migration was applied to test and simulation databases on the existing PostgreSQL instance.
+`tests/stream.test.js` uses real PostgreSQL and actual HTTP SSE clients. Tests cover persisted initial
+snapshots/progress, live engine events, completed/stopped runs, reconnect/missed-event replay,
+duplicate-ID deduplication, publication ordering, delayed low-ID commit, rollback, concurrent
+publishers, immutable positions, multiple clients/limits, isolation/auth, heartbeats, disconnect,
+stream-service shutdown/restart, atomic verification notifications and 450-row bounded backlog replay.
+The verification immutability test now excludes newly added report-notification metadata while
+still comparing all application and engine evidence before/after verification.
+
+Final full-suite command: `npm test`.
+
+```text
+Test Suites: 10 passed, 10 total
+Tests:       140 passed, 140 total
+Snapshots:   0 total
+Time:        16.67 s
+```
+
+All 13 new stream tests and the 127 existing tests passed. `git diff --check` passed. Initial
+replay testing exposed normal socket backpressure being treated as a fatal disconnect; the
+implementation now pauses until drain with bounded buffering. The backlog test's SQL fixture
+also needed an explicit UUID/text cast. Neither correction changed booking/payment behavior.
+
+Remaining: frontend and its authenticated streaming transport, optional stream retention/archive
+policy, operational load testing, proxy-specific deployment validation and richer metrics. No
+frontend was built. No automatic repair, broker, external provider or changed booking behavior was
+introduced. Pre-existing historical evidence/causality limits in section 18 still apply.
