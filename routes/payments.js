@@ -10,13 +10,14 @@ const router = express.Router();
 
 function parsePositiveId(value) {
   const id = Number(value);
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
+  return Number.isSafeInteger(id) && id > 0 && id <= 2147483647 ? id : null;
 }
 
 function eventResponse(res, result) {
   const errors = {
     not_configured: [503, "Mock payment configuration is missing"],
     invalid_signature: [400, "Invalid webhook signature"],
+    event_identity_conflict: [409, "Event ID reused with different payload"],
     invalid_event: [400, "Invalid mock payment event"],
     unknown_order: [503, "Payment order not yet available"],
     simulation_disabled: [404, "Simulation endpoint is disabled"],
@@ -50,6 +51,7 @@ router.post("/:paymentId/simulate", async (req, res) => {
     return eventResponse(res, await simulatePaymentOutcome({
       paymentId,
       outcome: req.body?.outcome,
+      delivery: req.body?.delivery,
       token: req.get("x-mock-simulation-token"),
     }));
   } catch (error) {

@@ -2,10 +2,11 @@ import dotenv from "dotenv";
 import { runner } from "node-pg-migrate";
 import path from "node:path";
 
+const simulationMode = process.argv.includes("--simulation");
 const testMode = process.argv.includes("--test");
 const direction = process.argv.find((arg) => arg === "up" || arg === "down") || "up";
 dotenv.config({
-  path: testMode ? ".env.test" : ".env",
+  path: simulationMode ? ".env.simulation" : testMode ? ".env.test" : ".env",
   override: true,
   quiet: true,
 });
@@ -16,7 +17,11 @@ if (!process.env.PGHOST || !process.env.PGDATABASE || !process.env.PGUSER) {
 if (testMode && process.env.PGDATABASE !== "ticket_booking_test") {
   throw new Error("Refusing test migration: PGDATABASE must be ticket_booking_test");
 }
-if (!testMode && process.env.PGDATABASE === "ticket_booking_test") {
+if (testMode && simulationMode) throw new Error("Choose only one database profile");
+if (simulationMode && (process.env.NODE_ENV === "production" || process.env.PGDATABASE !== "ticket_booking_simulation")) {
+  throw new Error("Simulation migration requires non-production ticket_booking_simulation");
+}
+if (!simulationMode && !testMode && ["ticket_booking_simulation", "ticket_booking_test"].includes(process.env.PGDATABASE)) {
   throw new Error("Refusing development migration while PGDATABASE is ticket_booking_test");
 }
 

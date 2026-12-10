@@ -1,0 +1,1225 @@
+# Ticket Booking Backend Simulation Platform â€” Implementation Blueprint
+
+Status: foundation, HTTP simulation engine and durable correctness verification implemented. Updated 11 December 2026.
+
+**Section 18 is the current implementation status and supersedes the earlier remaining-work lists.**
+Section 16 records the earlier foundation delivery. Earlier sections preserve the target architecture
+and original inspection; target features are not completion claims.
+
+The platform will create real contention and failures, observe actual backend behavior,
+and verify outcomes against PostgreSQL. It is an educational modular monolith, not a
+commercial ticketing product. The original planning task changed only this document; implementation is detailed in sections 16–18.
+
+## 1. Review scope and current baseline
+
+The local working tree is the source of this review, including pending mock-provider
+changes and existing hold-route/test edits. This does not assume those changes are already
+committed or deployed to GitHub. No pre-existing blueprint or repository AGENTS.md was found.
+
+| Area | Files reviewed |
+| --- | --- |
+| Entry points/configuration | `index.js`, `server.js`, `db.js`, `package.json`, `package-lock.json`, `jest.config.js`, `.gitignore`, `.env.example`, `.env.test.example` |
+| Routes | `routes/events.js`, `routes/holds.js`, `routes/bookings.js`, `routes/payments.js` |
+| Services/worker | `services/bookingService.js`, `services/holdExpirationService.js`, `services/paymentService.js`, `services/mockPaymentProvider.js`, `workers/holdExpirationWorker.js` |
+| Migrations | `1791625170632_create-events-and-seats.js`, `1791728011205_create-bookings-table.js`, `1791820000000_add-hold-expiration-indexes.js`, `1791900000000_add-event-pricing-and-payments.js`, `1792000000000_default-mock-payment-provider.js` |
+| Tests | `tests/setup.js`, `tests/health.test.js`, `tests/holds.test.js`, `tests/bookings.test.js`, `tests/bookingService.test.js`, `tests/holdExpirationService.test.js`, `tests/payment.test.js` |
+| Scripts/docs | `scripts/migrate.mjs`, `scripts/list-refund-required.js`, `test-concurrency.ps1`, `README.md`, `README-INTEGRATION.md` |
+
+Generated dependencies and private environment values are not design inputs. The lockfile
+root matches the manifest dependencies; no frontend package exists yet.
+
+Baseline executed during this review: `npm test` against the configured dedicated PostgreSQL
+test database: **6 suites passed, 60 tests passed, 0 snapshots, 3.273 seconds**. This includes
+27 payment cases. One test deliberately expects the competing-attempt 500 and transaction
+rollback; a passing suite does not mean that defect is fixed. No migrations were applied
+or changed during this planning task.
+
+## 2. Current architecture and functionality to preserve
+
+### 2.1 Application structure
+
+CommonJS Node.js + Express + `pg`, with `node-pg-migrate`. `server.js` builds the application
+and preserves exact raw JSON bytes for webhook verification. `index.js` starts HTTP and
+the expiration worker and handles shutdown. Tests import the app without starting workers.
+`db.js` configures a pool of at most 10 connections and a 2-second acquisition timeout.
+Tests use explicit PG environment fields; development may use `DATABASE_URL`.
+
+Event creation and seat holding currently contain transactional SQL in route handlers.
+Booking cancellation/lookup and payments use services. Expiration scans candidates then
+rechecks each under row locks; overlapping worker ticks are prevented within a process.
+There is no simulation engine, frontend, SSE stream, durable audit trail or run history.
+
+### 2.2 Existing API contract
+
+| Endpoint | Behavior to preserve |
+| --- | --- |
+| `GET /health`, `GET /health/db` | Process health and actual database name |
+| `POST /events`, `GET /events` | Transactional event/seat creation and database prices |
+| `POST /seats/:seatId/hold` | Five-minute hold; 201 acquisition, 409 contention; safe stale-booking expiration before re-hold |
+| `GET /bookings/:bookingId` | Booking, event and seat details |
+| `POST /bookings/:bookingId/cancel` | Pending cancellation and seat release; confirmed cancellation rejected |
+| `POST /payments/bookings/:bookingId/payments` | Database-derived INR amount; required idempotency key; 201 new, 200 replay, 202 initiating |
+| `GET /payments/:paymentId` | Persisted payment state |
+| `POST /payments/:paymentId/simulate` | Guarded immediate SUCCESS/FAILURE generation and local processing |
+| `POST /payments/webhooks/mock` | Exact-body HMAC verification and transactional processing |
+
+The refund queue script only lists records. The PowerShell concurrency script sends real
+hold HTTP requests, checks the test database and summarizes response codes. It lacks a
+coordinated arrival schedule, durable history, latency analysis and final-state verification.
+
+### 2.3 State machines and constraints
+
+- Seat: `AVAILABLE -> HELD -> BOOKED`; cancellation/expiration releases a held seat.
+- Booking: `PENDING -> CONFIRMED | EXPIRED | CANCELLED`.
+- Payment: `INITIATING -> PENDING -> SUCCEEDED | FAILED`; unusable captures become
+  `REFUND_REQUIRED`. Schema permits `REFUNDED`, but no refund workflow is implemented.
+- Mutations lock **seat -> booking -> payment**, use PostgreSQL time, and commit related
+  changes atomically. Expiration/re-hold must never release somebody else's new hold.
+- Seat number is unique within an event. Check constraints enforce states and require
+  seat hold timestamps exactly when status is HELD.
+- Partial unique indexes enforce one PENDING booking per seat and one
+  INITIATING/PENDING/SUCCEEDED/REFUND_REQUIRED payment per booking.
+- Idempotency keys, provider orders/payments, and webhook event IDs are unique.
+- Amounts are positive integer paise; currency is constrained to INR.
+- Event deduplication and payment/booking changes share a transaction; rollback permits retry.
+- Booking confirmation requires a verified payment event on the application HTTP path.
+
+Preserve meaningful PostgreSQL tests, current APIs, database-derived prices, lock order and
+late-capture safeguards. Do not add a public confirmation endpoint or use simulation to
+bypass services. Historical migrations remain immutable.
+
+## 3. Mock provider review and gaps
+
+### 3.1 Working implementation
+
+`mockPaymentProvider.js` creates UUID orders and SUCCESS/FAILURE events without database or
+network access. HMAC-SHA256 covers the complete event, including its ID; signature/token
+checks use constant-time comparison. Each generated event gets a new UUID; the payment ID
+is derived from its order. The service loads stored price/order data, generates the event,
+and enters `receivePaymentEvent`, the same verifier used by the HTTP webhook.
+
+The testing endpoint is opt-in, token-protected and disabled in production. Legacy provider
+rows remain readable but cannot be simulated. No live gateway implementation remains;
+historical migration and rollback literals preserve compatibility.
+
+### 3.2 Findings and planned treatment
+
+| Finding | Consequence | Planned correction |
+| --- | --- | --- |
+| Failed A, retry B, then capture A violates the active-payment index | HTTP 500; capture accounting rolls back | Explicit payment constraint correction before advanced scenarios; section 7 |
+| No durable provider ledger/request key | Cannot recover accepted orders after response loss; stranded INITIATING possible | Provider-owned persistence and idempotent lookup |
+| Any order-creation exception marks INITIATING failed | Future timeouts could incorrectly imply definite rejection | Separate definite rejection from unknown acceptance |
+| Immediate simulation processes events in-process | Does not exercise HTTP delivery failure | Retain compatibility endpoint; runner uses actual signed webhook HTTP |
+| Every simulation call generates a new event ID | Calling twice is not exact duplicate delivery | Persist and redeliver identical signed bytes |
+| Outcomes are not frozen per order | Repeated calls can contradict earlier outcomes without a script | Persist fixed outcome; contradictory notifications require explicit advanced script |
+| Dedupe table lacks payload hash/correlation/decision | Cannot distinguish changed payload under same event ID; little investigation evidence | Add nullable metadata; separate delivery attempts from committed decisions |
+| Mismatched events consume their IDs and return 200 | HTTP acceptance does not imply payment acceptance | Preserve explicit mismatch decision; corrected payload uses a new ID |
+| Failure after success reports `payment_failed` despite unchanged state | UI could falsely show a downgrade | Add decision/resulting-state metadata; committed facts drive state |
+| Internal `confirmBookingTransaction` bypasses payment and duplicates confirmation SQL | Future callers could violate payment-backed confirmation | Restrict application confirmation to verified payment processing; deliberately adapt helper tests |
+| No seat-list API | HTTP-only runner cannot discover generated seat IDs | Add paginated seat discovery; never guess sequences |
+| Hold acquisition is not idempotent | A lost hold response cannot be safely recovered by blind retry | Optional hold idempotency and operation lookup before response-loss scenarios |
+| Business SQL in event/hold routes | Harder to instrument consistently | Small service extraction preserving behavior |
+| No run scope, scheduler, audit log, results or SSE | UI counters cannot prove correctness | Add isolated control, execution, observation and verification modules |
+| Some JS-safe values exceed PostgreSQL INTEGER/string bounds | Malformed requests may return database errors/500 | Align validators with schema and normalize parser errors |
+| No DB statement/lock deadlines or structured tracing | Drain can hang; contention is hard to explain | Bounded deadlines and measured request/SQL correlation |
+| Expiration assumes consistent booking/seat timestamps | Inconsistent data may be released incorrectly | Preserve shared expiry writes; detect drift as an invariant violation |
+| No unique CONFIRMED-booking-per-seat index | Guarantee depends on application locks/state | Audit first, then add a confirmed-booking partial unique index |
+| Old `README-INTEGRATION.md` suggests renaming migration timestamps | Conflicts with immutable migration policy | Replace obsolete patch instructions in a later documentation change |
+| Simulation token does not authorize ordinary booking APIs | Shared instance could be contaminated | Dedicated local instance and trusted run-scoped capabilities |
+
+The same-key/different-booking race can return generic active-attempt conflict in one catch
+path; preserve 409 while making the error code accurate. Pool size and a shared event loop
+are real experiment limits: this is not a calibrated production benchmark.
+
+## 4. Proposed architecture and isolation
+
+### 4.1 Modular monolith
+
+One repository, one Express application, one PostgreSQL installation. The simulation profile
+runs that application against **`ticket_booking_simulation`** on a separate local port from
+optional normal development. Run management, scheduler, provider, verifier and SSE publisher
+are modules in the same process. This is another profile/instance of the monolith, not a
+simulator microservice. No Redis, broker, Kafka, Kubernetes or additional infrastructure.
+
+```mermaid
+flowchart LR
+  UI[React + TypeScript] -->|control HTTP| MANAGER[Run manager]
+  MANAGER --> RUNNER[Virtual-user scheduler]
+  RUNNER -->|real loopback HTTP| API[Express application APIs]
+  API --> SERVICES[Domain services and row locks]
+  SERVICES --> DB[(Application tables)]
+  SERVICES --> PROVIDER[Mock provider]
+  PROVIDER --> LEDGER[(Provider orders and events)]
+  LEDGER --> DELIVERY[Delivery scheduler]
+  DELIVERY -->|signed HTTP webhook| API
+  SERVICES --> OUTBOX[(Transactional outbox)]
+  OUTBOX --> STREAM[Durable SSE publisher]
+  STREAM --> UI
+  VERIFY[Read-only verifier] --> DB
+  VERIFY --> LEDGER
+  VERIFY --> RESULTS[(Persisted reports)]
+  RESULTS --> UI
+```
+
+Proposed incremental organization:
+
+```text
+config/                       validated application/simulation profiles
+services/                     existing services; extracted event/hold services
+simulation/
+  routes.js                   controls and investigation reads
+  runService.js               lifecycle, immutable configuration snapshots
+  runner.js                   bounded virtual-user execution
+  httpClient.js               HTTP deadlines and retry classification
+  scenarioSchema.js           versioned validation and presets
+  deterministic.js            seeded decisions independent of completion order
+  requestContext.js           validated run/user/action capabilities
+  recorder.js                 request observations and control events
+  scheduler.js                persistent due actions/delivery leases
+  verifier.js                 read-only invariant queries and reports
+  recovery.js                 interrupted runs and stale attempts
+services/mockProviderStore.js  provider-only persistence
+observability/                transactional outbox and SSE publication
+frontend/                     React + TypeScript; separate package/lockfile
+```
+
+Keep the backend CommonJS; a full TypeScript conversion is unnecessary. The runner may write
+its own metadata but cannot import domain mutation services or execute SQL against booking,
+seat or payment tables. Fixture creation also uses `POST /events`. Only the verifier reads
+application data directly. Scoped maintenance deletion is distinct from simulated outcomes.
+
+### 4.2 Isolation and access
+
+- Add `.env.simulation.example`, explicit simulation start/migrate commands and one validated
+  configuration loader before pool imports. Prevent `.env` from overriding the chosen profile.
+- Check both resolved configuration and `SELECT current_database()`. Interactive simulation
+  refuses `ticket_booking` and `ticket_booking_test`. Prefer a PostgreSQL role restricted to
+  the simulation database on the existing server.
+- Automated engine integration tests use the dedicated test database under an explicit test
+  profile; they must not share the interactive database or concurrently run the manual script.
+- Default controls off. Production refuses simulation-enabled startup, mounts no control
+  routes, and starts no simulation workers; service guards provide defense in depth.
+- Bind to loopback by default. Derive the runner target from the listening server address;
+  scenario JSON cannot supply arbitrary URLs. Do not introduce an arbitrary HTTP load generator.
+- Frontend controls use a local operator session: HttpOnly SameSite cookie and Origin/CSRF
+  checks. Provider signing secrets and internal runner tokens remain server-side. SSE uses
+  same-origin cookies, never tokens in query strings.
+- Issue run capabilities to the runner. Validate run/user/action and entity membership; a
+  client-provided run header is not authorization. Derive booking/payment membership through
+  seat and event relationships, including background work and requests without tracing headers.
+- Scope events at creation. Reject cross-run entity access and unscoped writes during runs.
+  Start with one active run per instance, enforced in PostgreSQL as well as the manager.
+
+## 5. Backend modification plan
+
+1. Extract event/hold services without changing existing endpoints or responses. Add stable
+   machine-readable error codes/request IDs while preserving current fields.
+2. Add seat discovery and paginated investigation reads. These are read-only projections,
+   not database mutation backdoors.
+3. Keep normal holds at five minutes. For trusted simulation runs only, derive a bounded hold
+   duration from saved configuration, not a public body override. Compute one database expiry
+   and write it to both seat and booking. Running scenarios use real time, not global fake timers.
+4. Add optional idempotency to hold and event creation. Store scope/key, fingerprint and resulting
+   entity/response atomically. Same key/different input returns 409. Existing callers without
+   keys retain their behavior. Add a guarded operation lookup for recovery after response loss.
+5. Propagate validated run/user/action/request IDs. Workers derive scope from persisted entities.
+   Instrument real committed transitions in the same transaction as mutations.
+6. Improve provider acceptance/error classification and lookup before adding timeout controls.
+   Provider calls remain outside booking transactions and use stable provider request keys.
+7. Add reconciliation as a domain workflow with normal locks and verified events. The simulator
+   invokes it through HTTP; it cannot overwrite statuses to satisfy an expected result.
+8. Add explicit start/stop/drain for new workers. Keep importing `server.js` free of background
+   timers. Configure bounded request, statement and lock deadlines with clear error classification.
+
+## 6. Simulation engine and scenario model
+
+### 6.1 Virtual users
+
+Each user is an asynchronous state machine, not a browser or thread:
+`SCHEDULED -> ACQUIRING -> HELD -> PAYING -> OBSERVING -> DONE`, with explicit conflict,
+cancellation, abandonment, timeout, retry-exhaustion and interruption alternatives.
+
+Create fixtures through HTTP, list seat IDs, then release users according to burst or ramp
+arrivals. Use a bounded async pool and HTTP in-flight cap, not an unbounded Promise.all.
+Persist logical actions, due times, attempt numbers and retry decisions. Record scheduled
+versus actual start, end, duration and launch lag so scheduler overload is visible.
+
+Seat strategies: same-seat contention, round-robin and seeded uniform initially; hot-seat
+distributions later. Use synthetic emails such as `run.<id>.user.17@example.test`.
+The runner reads IDs from responses; it never guesses auto-increment sequences.
+
+A versioned seeded PRNG selects inputs by `(seed, userIndex, action, attemptIndex)`, avoiding
+global random consumption driven by completion order. Save resolved decisions and algorithm
+version. A seed reproduces inputs and intended schedules, **not UUIDs, race winners, exact
+latencies, OS scheduling or database lock interleavings**.
+
+Timeout means no observed response, not rollback. Keep transport and application outcomes
+separate. Retry a logical action with the same idempotency key; use a new payment key only
+after verified failure and an explicit new attempt. Poll after 202. Hold-response-loss
+scenarios require hold idempotency/operation lookup first. Retry selected network/5xx/429
+errors with capped deterministic backoff, never blindly retry invalid input or same-seat 409.
+A scenario may explicitly select another seat after conflict. All retries consume a budget.
+
+### 6.2 Versioned configuration
+
+Illustrative final configuration; unsupported fields must be rejected until their phase ships:
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "Twenty users competing for one seat",
+  "seed": "contention-demo-01",
+  "fixture": { "capacity": 1, "pricePaise": 10000, "holdDurationMs": 10000 },
+  "users": {
+    "count": 20,
+    "concurrency": 20,
+    "arrival": { "kind": "burst", "spreadMs": 0 }
+  },
+  "seatSelection": { "kind": "sameSeat", "seatIndex": 0 },
+  "behavior": { "afterHold": "pay", "thinkTimeMs": { "min": 0, "max": 0 } },
+  "http": { "timeoutMs": 3000, "maxAttempts": 2, "backoffMs": 200 },
+  "payment": {
+    "outcome": { "kind": "fixed", "value": "SUCCESS" },
+    "processingDelayMs": { "min": 0, "max": 0 },
+    "orderResponse": "normal",
+    "webhook": { "delayMs": 0, "duplicateCopies": 0, "retryMaxAttempts": 3 }
+  },
+  "execution": { "maxDurationMs": 60000, "drainTimeoutMs": 20000 },
+  "expectations": { "maxConfirmedBookings": 1, "requireSettled": true }
+}
+```
+
+Support fixed SUCCESS/FAILURE first. Later add seeded probability (finite 0â€“1), processing
+delays, rejected creation, accepted-request response loss, and explicit ordered notification
+scripts. Distinguish provider capture time from delivery time. Fixed and scripted modes are
+mutually exclusive. Duplicate copies redeliver one event; they do not regenerate its ID.
+Named injection points: `before_accept`, `after_accept_before_response`, `before_delivery`,
+`after_commit_before_ack`. Failure modes must state which component actually observed what.
+
+Validate server-side and mirror in UI. Reject unknown fields, non-finite numbers, unsafe
+integers, negative durations and impossible references. Proposed starting ceilings: 1â€“1,000
+users, 1â€“100 concurrency, 1â€“1,000 seats, 10,000 HTTP attempts/deliveries, 10-minute execution
+and 2-minute maximum drain. These are configurable server caps, not throughput promises.
+Prices remain within PostgreSQL INTEGER bounds. Show worst-case request/duration estimates.
+Expectations are assertions, never instructions to force database outcomes.
+
+### 6.3 Run lifecycle
+
+`CREATED -> PREPARING -> RUNNING -> DRAINING -> VERIFYING -> COMPLETED`.
+Stop: `PREPARING/RUNNING -> STOPPING -> DRAINING -> VERIFYING -> STOPPED`.
+Failures record FAILED; restart after process death marks unfinished execution INTERRUPTED.
+Execution status and verification verdict are independent: COMPLETED may still have FAIL.
+
+Start uses an idempotent compare-and-set transaction. Stop prevents new actions, lets
+in-flight requests drain for a bounded interval, and records unknown outcomes. It cannot
+undo committed bookings. Do not implicitly cancel every held booking on stop: that changes
+the experiment. Accepted provider notifications drain within the window; intentionally
+unresolved deliveries are reported as incomplete.
+
+A heartbeat and fenced executor token prevent competing run owners. Initially do not resume
+virtual-user scripts automatically after a crash. Reclaim expired delivery leases safely,
+mark execution interrupted, and offer explicit reconciliation/verification. Never blindly
+replay a non-idempotent action. Persist progress and stop workers before closing pools.
+
+## 7. Payment correctness and recovery prerequisites
+
+### 7.1 Durable mock provider
+
+Add provider-owned order/event storage behind a module that cannot update seats, bookings
+or local payment states. It uses the same PostgreSQL server but a separate transaction from
+application order persistence: combining them would hide the response-loss failure boundary.
+
+Create/replay one provider order per stable request key. Persist immutable amount/currency,
+chosen outcome and signed notification bytes. Lookup by request key recovers acceptance after
+a lost response. Provider records must be representable before local `provider_order_id`
+is written; do not require a linkage that makes orphan acceptance impossible to demonstrate.
+
+The delivery scheduler sends actual HTTP to `/payments/webhooks/mock`. Persist due time,
+copy/attempt identity, lease, status, HTTP response/outcome and transport errors. Claim work
+in a short transaction, release the connection, then send HTTP. Retry exact bytes/event IDs.
+A crash after delivery but before acknowledgment produces a duplicate, handled by consumer
+idempotency. Do not claim exactly-once transport.
+
+The immediate `/simulate` endpoint remains compatible for local manual use, but the run
+engine must use scheduled signed HTTP delivery. Controls select provider behavior, never
+desired booking state. Basic outcome per order is immutable; advanced contradictory event
+scripts are explicit and separately tested.
+
+### 7.2 Competing capture defect â€” explicit schema decision
+
+The current payment index combines active attempts with captured/refund-required money.
+Failed A followed by pending B prevents A from becoming even REFUND_REQUIRED. Dropping
+the index without replacement, discarding A's capture, or falsely failing B is incorrect.
+
+Proposed correction, implemented as a distinct reviewed migration/test phase:
+
+- Add a payment guard keyed by booking ID with one selected attempt and an optional fulfilled
+  payment reference. Composite foreign keys enforce booking/attempt correlation.
+- Lock seat, booking, guard, then payment rows in ascending ID order; update all affected
+  paths consistently. Instrumentation/publication must not introduce reverse lock dependencies.
+- Install separate partial unique indexes for INITIATING/PENDING attempts and SUCCEEDED
+  payments per booking. Preserve idempotency/provider-reference uniqueness.
+- Persist unique provider captures and refund obligations. Multiple captures may require
+  refunds, but only the selected eligible attempt can fulfill a booking once.
+- If old A captures after B is selected, mark A REFUND_REQUIRED and leave B's real state
+  intact. If already fulfilled, another genuine capture requires refund. Duplicate capture
+  delivery reuses its obligation; it cannot create another refund liability.
+- Block creation on expired/cancelled/confirmed bookings and unresolved selected attempts.
+  Preserve conservative ordinary single-attempt refund behavior.
+- Audit/backfill guards from unambiguous existing rows; abort on anomalies instead of silently
+  repairing them. Install replacement constraints before removing the overly broad index in
+  the coordinated release. Do not edit historical migrations.
+
+This deliberately corrects the domain constraint, not merely simplifies the mock. It permits
+accurate refund accounting while preserving one selected active attempt and one successful
+fulfillment. Existing status names remain. Replace the test expecting 500 with assertions
+for durable refund accounting and an unchanged competing attempt. Do not enable advanced
+out-of-order scenarios before this phase passes.
+
+### 7.3 Reconciliation
+
+For stale INITIATING, query provider request identity: attach an accepted order, mark failure
+only on definite rejection/non-acceptance, or retain unresolved state with retry metadata.
+Elapsed time alone is not proof of failure. For captured-but-unapplied events, replay the
+original signed notification through HTTP. Never invent a capture from local PENDING state.
+
+Record recovery actions and decisions. Verification remains read-only; separately requested
+recovery produces report revision N+1 with before/after evidence. Mock refund execution can
+be a later optional feature; a documented REFUND_REQUIRED obligation is already meaningful.
+
+## 8. Database plan and migrations
+
+Add migrations after the current latest timestamp; never rename/edit applied files. Use
+nullable historical fields when backfill cannot be proven. Preserve business deletion FKs.
+
+| New table/change | Essential fields/constraints | Delivery phase |
+| --- | --- | --- |
+| `simulation_runs` | UUID, immutable config/seed/version, lifecycle/version, executor fence/heartbeat, limits/timestamps, finish reason; unique active-instance slot | Foundation |
+| `events.simulation_run_id` | Nullable indexed FK; unique non-null run ID for one fixture event per run initially | Foundation |
+| `simulation_users` | Run + user ordinal unique, synthetic identity, planned decisions and final reason | Runner |
+| `simulation_actions` | Unique run/user/logical-action identity, request key/hash, kind, due time, state, retry budget, lease/version | Runner |
+| `simulation_request_attempts` | Action + attempt unique, request ID, method/path, transport/HTTP outcome, entity IDs, timings; redacted | Runner |
+| `operation_idempotency` | Operation scope + key unique, fingerprint, entity/response; atomic with hold/event creation | Foundation/recovery |
+| `domain_event_outbox` | UUID, run/entity/request correlation, type/schema version, before/after states, DB time, publication marker | Instrumentation |
+| `simulation_stream_events` | Run + published sequence PK, unique source-event ID, type/payload/published time | Instrumentation |
+| `simulation_results` | Run + revision unique, snapshot time/watermark, verifier version, verdict, metrics/invariant details and incomplete reasons | Verification |
+| `mock_provider_orders` | Unique request key/order ID, immutable price/currency, selected behavior, accepted/outcome time, run scope | Provider recovery |
+| `mock_provider_events` | Unique event ID, immutable bytes/hash, local order reference, type, signing-key version; provider-order FK added with the durable ledger | Basic delivery in phase 3; extended in phase 5 |
+| `mock_webhook_deliveries` | Event/copy/attempt identity, due time, lease, status and response/error | Basic delivery in phase 3 |
+| `payment_webhook_events` additions | Nullable payment/run correlation, payload hash, processing decision/resulting state; existing PK retained | Instrumentation/recovery |
+| Payment guard/capture/refund records | Selected attempt and fulfillment constraints; unique provider capture/refund references | Correctness prerequisite |
+| Confirmed booking index | Unique seat where booking CONFIRMED, after existing-data audit | Correctness prerequisite |
+
+Index due work on `(state,due_at)`, request history on `(run_id,started_at,id)` and stream
+reads on `(run_id,sequence)`. Scope bookings/payments through their seat/event relationships
+rather than introducing redundant writable ownership columns. Validate denormalized run
+correlation in observations. Provider signatures/secrets are not exposed through public reads.
+
+Phase 3 persists generated events and their HTTP delivery attempts even before the full
+provider acceptance ledger exists. Phase 5 adds provider-order identity/lookup and backfills
+eligible event references without treating missing historical acceptance evidence as known.
+The verifier uses the evidence available in each capability version; it cannot certify
+accepted-request recovery until the durable ledger has been implemented.
+
+Cleanup accepts only terminal runs in the approved simulation database with no pending work.
+Delete scoped dependent observations/provider records and payments before bookings/seats/event;
+never use unrestricted TRUNCATE. Preserve summary/config or an explicit purged tombstone.
+Retention cannot remove active-run evidence. Do not relabel or delete legacy provider rows.
+
+## 9. API endpoint contracts
+
+Existing application routes stay compatible. Add `code`, `request_id` and resulting-state
+fields where useful without removing current response keys. New controls use `/simulation`
+and are disabled outside the simulation/test profile. All list endpoints use bounded limits.
+
+| Method/path | Request | Response and semantics |
+| --- | --- | --- |
+| `GET /events/:eventId/seats?afterId=&limit=` | Run capability in simulation mode | 200 `{seats:[{id,seat_number,status,hold_expires_at}],nextCursor}`; 404 missing event |
+| `GET /simulation/capabilities` | Operator session | Schema/version, available fault modes, ceilings, profile identity; no secrets |
+| `POST /simulation/scenarios/validate` | `{config}` | 200 normalized config/estimates/warnings; 422 `{errors:[{path,code,message}]}` |
+| `POST /simulation/runs` | `{config}`, `Idempotency-Key` | 201 `{run}` in CREATED; same key/hash replays; changed input 409 |
+| `GET /simulation/runs?cursor=&limit=` | Operator session | Paginated summaries |
+| `POST /simulation/runs/:id/start` | Empty body, idempotency key | 202 `{run_id,status}`; repeat returns current state; capacity/lifecycle conflict 409 |
+| `POST /simulation/runs/:id/stop` | `{reason}` | 202 stopping/draining; repeated terminal stop returns current state; never deletes data |
+| `GET /simulation/runs/:id` | â€” | Immutable config, lifecycle, provisional counters, snapshot cursor/completeness flags |
+| `GET /simulation/runs/:id/events` | `Last-Event-ID` or non-secret `after` cursor | Durable SSE stream, section 10 |
+| `GET /simulation/runs/:id/results?revision=` | â€” | 200 immutable report; 202 `{status:"not_ready"}` before first verification |
+| `GET /simulation/runs/:id/requests` | Cursor, user/action/status filters | Redacted paginated HTTP attempts |
+| `GET /simulation/runs/:id/entities/:kind` | Allowlist: seats/bookings/payments/provider-events | Scoped persisted entity records and timeline links |
+| `GET /simulation/runs/:id/operations/:operationId` | Runner capability or operator session | Committed operation/entity reference or pending/unknown classification; no inferred failure |
+| `POST /simulation/runs/:id/verify` | Empty body | 202 verification job; only terminal/drained runs; domain data remains read-only |
+| `POST /simulation/runs/:id/reconcile` | Bounded allowlisted recovery mode | 202 recovery job; terminal run only; creates new evidence/report revision |
+| `POST /simulation/runs/:id/provider-events` | `{payment_id,scriptStepId}` and internal capability | 202 scheduled event references; behavior from saved config and price/order from server |
+| `DELETE /simulation/runs/:id/data` | Explicit terminal-run cleanup | 202; 409 active/pending work; retain summary/tombstone |
+
+For creation, send the complete section 6 configuration as `{ "config": ... }` with an
+idempotency key. Start returns immediately, before virtual users finish. The UI obtains
+a snapshot, opens SSE, and later fetches the verification report. Example start response:
+
+```json
+{"run_id":"9e909b60-c69e-4192-a17b-113999e6f469","status":"PREPARING"}
+```
+
+New controls return 401/403 for session/scope failures, 404 for disabled or missing resources,
+409 for lifecycle conflicts, 422 for invalid config and 429 for resource limits. Webhook HMAC
+is required independently of run/session authorization. The provider-events endpoint selects
+a configured behavior step, not an arbitrary booking status, amount or currency.
+
+## 10. Backend instrumentation and SSE
+
+### 10.1 Separate intent, observation and committed facts
+
+1. Intent: planned user actions/provider decisions from the engine.
+2. Observation: actual HTTP starts, responses, timeouts and delivery attempts.
+3. Committed fact: a domain transition recorded with its PostgreSQL transaction.
+
+Example committed fact:
+
+```json
+{
+  "schemaVersion": 1,
+  "sourceEventId": "uuid",
+  "runId": "uuid",
+  "type": "booking.confirmed",
+  "source": "application",
+  "requestId": "uuid",
+  "virtualUserId": "17",
+  "entity": { "kind": "booking", "id": 42 },
+  "occurredAt": "2026-12-10T10:00:00.000Z",
+  "data": { "from": "PENDING", "to": "CONFIRMED", "paymentId": 73 }
+}
+```
+
+Event types include `hold.acquired/rejected/expired`, `booking.cancelled/confirmed`,
+`payment.order_created/failed/captured/refund_required`, `webhook.duplicate/rejected`,
+`request.completed`, `run.state_changed` and `verification.completed`. A transport timeout
+is not a payment failure. Failed requests/rolled-back transactions may have request evidence
+but never a committed confirmation fact. Rejected-event observations are distinct from
+the accepted-event dedupe table. Collect SQL duration/lock-wait data only when measured;
+do not invent lock events from HTTP status codes. Redact emails, tokens and signatures.
+
+### 10.2 Commit-safe publication
+
+Write domain outbox facts inside the mutation transaction. A publisher reads only committed
+rows and writes the durable stream in a separate short transaction. Do not use an outbox
+BIGSERIAL directly as the SSE cursor: two transactions can allocate IDs then commit in the
+opposite order, causing reconnecting readers to miss the later commit with a lower ID.
+
+Use one fenced publisher per instance and a per-run stream counter allocated under a lock
+during publication. Source-event uniqueness prevents double publication. Cursor order is
+**publication order**, not a claim of global commit order. Preserve entity versions and
+request correlation to explain causality. Publisher transactions hold no seat/booking locks;
+domain transactions never wait on stream-counter locks or SSE clients.
+
+SSE uses `text/event-stream`, no-cache headers, named events and `id: <run-id>:<sequence>`.
+Heartbeat comments about every 15 seconds keep connections alive. Reconnect replays durable
+rows after the cursor; clients deduplicate by sequence. Continuously read the durable log
+instead of switching to an unsynchronized in-memory subscription. An EventEmitter can wake
+a poller but is not authoritative storage.
+
+Return an initial snapshot/watermark and entity versions. Older replay must not regress a
+newer snapshot; refresh persisted state when uncertain. Foreign/invalid cursors return 400.
+Expired cursors trigger a reset/new snapshot rather than silently omitting history. Bound
+pages and client buffers, disconnect slow consumers and let them replay; never block commits.
+Display connected/reconnecting/stale status explicitly. Do not count replayed events twice.
+
+## 11. React + TypeScript frontend
+
+Use a small separate frontend package, development proxy and same-origin local static build.
+Server runtime validation is authoritative; typed DTOs/schema versions align the frontend.
+The frontend cannot fabricate seat availability, successful payments or confirmed bookings.
+
+| Page | Components and responsibilities |
+| --- | --- |
+| Scenario configuration | Presets, seed/config editor, bounded concurrency/arrival controls, payment behavior editor, server validation and request-budget estimate |
+| Live run monitor | Start/stop status, connection banner, provisional metrics, latency/launch-lag charts, user table, seat grid and filtered event timeline |
+| Results | Execution status versus PASS/FAIL/INCONCLUSIVE, persisted counts, invariant violations, unresolved actions and report revisions |
+| Entity investigation | Booking/seat/payment details, provider event/delivery attempts, correlated requests and before/after transitions |
+| Run history | Filter/search, compare seed/config/results, rerun as a new run and scoped cleanup |
+
+Reusable components: ScenarioForm, ValidationSummary, RunStatus, RunControls, MetricCard,
+SeatGrid, VirtualUserTable, EventTimeline, RequestDetail, PaymentTimeline, InvariantTable,
+ConnectionStatus and ReportExport. Virtualize large lists, paginate history and cap chart
+samples. Label live counters provisional. Only the verifier supplies correctness verdicts.
+Use labels/icons as well as color; expose timing/seed limits. No customer checkout, account
+management or production ticketing frontend is part of this platform.
+
+## 12. Result storage and correctness verification
+
+### 12.1 Establishing the final snapshot
+
+User scripts finishing is not run completion. Drain tracked HTTP requests and provider
+deliveries, account for expiration-worker transactions, and wait for hold expiry when the
+scenario requires settled holds. At the deadline, list pending requests/events/holds and
+unknown acceptances explicitly; unexplained work yields INCONCLUSIVE, not an invented pass.
+
+Close run mutation admission after drain. Provider/expiration workers participate in the
+same barrier and in-flight accounting. Already admitted operations may finish. Record a
+cutoff, publish outstanding facts, then run all invariant queries in one short **REPEATABLE
+READ, read-only transaction**. Save the resulting immutable report after collecting the
+snapshot. Never hold a DB transaction open while waiting for network work. A provisional
+snapshot can be taken earlier with a clear as-of timestamp.
+
+STOPPED/INTERRUPTED runs remain inspectable without claiming settlement. Explicit recovery
+reopens controlled admission and produces revision N+1; it never silently rewrites the old
+report. Reading/verification cannot itself repair bookings or set expected outcomes.
+
+### 12.2 Invariants
+
+| Check | Persisted evidence / interpretation |
+| --- | --- |
+| No double booking | At most one confirmed booking per seat; confirmed seat count no greater than capacity |
+| Booking/seat agreement | Confirmed bookings reference BOOKED seats; every BOOKED seat has exactly one confirmed booking |
+| Hold agreement | HELD seat has one PENDING booking and matching expiry; settled runs have no overdue holds |
+| Payment-backed confirmation | Exactly one applied verified capture for each confirmed booking at its database price/currency |
+| Idempotency | One entity/provider order per logical key despite multiple HTTP attempts |
+| Provider correlation | Local order/payment references match provider identity, amount, currency and run |
+| Duplicate protection | One committed application/decision per event identity, even with multiple deliveries |
+| Capture accounting | Every authoritative capture is applied, refunded or represented by a refund obligation; no lost captures |
+| Late-capture safety | Expired/cancelled bookings stay unconfirmed; a different booking's new hold is not released |
+| Isolation | All run entities/actions belong to its fixture; target is the approved simulation database |
+| Completeness | No unexplained in-flight action, unknown acceptance, unaccounted capture or required pending event |
+| Event truthfulness | State/audit versions agree; no rolled-back transaction supplies committed success evidence |
+
+Store expected predicate, observed values, verdict and violating entity IDs for each check.
+REFUND_REQUIRED can be the correct result of a late-capture experiment. Intended payment
+failure differs from invariant failure. An intentionally lost notification may explain an
+unsettled payment, but cannot be mislabeled complete settlement. Store scenario-expectation
+checks separately from safety invariants and completeness.
+
+Metrics: requested/launched/completed users, HTTP outcomes per endpoint, logical actions vs
+retries, state counts, unique captures, refund amounts, webhook copies/retries/duplicates,
+unresolved actions, elapsed time and throughput. Keep request p50/p95/p99, launch lag and
+end-to-end user duration separate and label population/sample size. Bounded aggregates plus
+paginated raw attempts support investigation. Reports include immutable seed/config, app
+revision and dirty flag, schema/verifier versions and worker/runtime settings.
+
+## 13. Testing strategy
+
+Keep meaningful PostgreSQL-backed tests. Unit tests are suitable for configuration, PRNG
+and scheduler decisions; they cannot establish booking/payment consistency.
+
+- Compatibility: current endpoints, locks, state transitions, signatures and existing tests
+  remain green. Replace only explicitly defective expectations with documented new assertions.
+- Migrations: clean install and upgrade with legacy rows; anomaly detection; replacement
+  constraints prevent concurrent active/successful attempts while allowing real refunds.
+  Verify data preservation and explicitly document rollback limits.
+- Real network: start the app on an ephemeral loopback port with a guarded test profile;
+  engine users and webhook delivery use HTTP. Test fixtures may use SQL, but the runner cannot.
+- Concurrency: many users/one seat, mixed seats, capture/cancellation/expiration races,
+  same-key initiation, old capture after retry and simultaneous duplicate delivery. Assert
+  allowed outcomes/invariants, not a specific winning user.
+- Ambiguity/recovery: accepted order with response lost; crash before local linkage;
+  webhook committed with ACK lost; leased-job restart; stop during HTTP; exhausted budgets.
+- Instrumentation: rollback emits no fact; reversed transaction commit order loses no SSE
+  event; reconnect, retained-history reset, dedupe and backpressure all work.
+- Isolation: wrong DB/target/profile, forged headers, cross-run access, production guards,
+  absent sessions/tokens and secret redaction. Reject arbitrary non-loopback targets.
+- Verifier: consistent and deliberately corrupt fixtures; coherent snapshot; distinguish
+  FAIL from INCONCLUSIVE; recovery generates a new immutable revision.
+- Frontend: schema/capability validation, disabled controls, stale banner, replay dedupe,
+  persisted refresh; browser smoke test from scenario configuration to verified results.
+- Resource bounds: pool/timer cleanup, bounded buffers, stop deadlines, and no background
+  worker leakage across tests. Record local load limits rather than asserting universal speed.
+
+Keep the test database guard. Do not run the manual concurrency script against the automated
+test database during tests. A future smoke script uses a scoped run on the simulation profile.
+No external gateway or new infrastructure is needed for any of this coverage.
+
+## 14. Implementation order, dependencies and acceptance gates
+
+| Phase | Work | Dependencies | Acceptance gate |
+| --- | --- | --- | --- |
+| 0. Baseline/contract cleanup | Small event/hold service extraction, validation, internal confirmation boundary, outdated docs | Blueprint | Existing APIs preserved; tests green; no application confirmation bypass |
+| 1. Isolation/run foundation | Simulation profile/DB guard, production disablement, config/run schema, capabilities, seat discovery, hold/fixture idempotency | 0 | Wrong database/run rejected; HTTP fixtures discoverable; duplicate start has one execution |
+| 2. Evidence/verifier | Correlation, transactional outbox, publication sequence, read-only invariant queries/report revisions | 1 | Rollback truth and cursor-order tests pass; deliberate inconsistencies detected |
+| 3. Minimal HTTP engine | Bounded users, burst/ramp/seat strategies, fixed outcomes, actual signed HTTP delivery, stop/drain | 1, 2 | Headless contention/success/failure runs have DB-verified reports; runner has no domain SQL |
+| 4. SSE/React investigation | Configuration, monitor, results/history, entity timelines, reconnect/backpressure | 2, 3 | End-to-end UI shows persisted outcomes and survives reconnect |
+| 5. Payment recovery prerequisites | Durable provider lookup, unknown acceptance, competing-attempt guard/capture correction, reconciliation | 0â€“3 | Old 500 defect replaced by correct refund accounting; crash/response-loss tests pass |
+| 6. Configurable faults | Seeded probability, delays/timeouts, response loss, duplicate/delayed/out-of-order events and delivery failures | 5; UI extends 4 | Each capability has a named injection point, bounded execution and verified accounting |
+| 7. Reproducibility/polish | Presets, compare/export, interruption/recovery UX, retention/cleanup and documentation | 4â€“6 | Honest seed limits, bounded resources and full regression/network/UI coverage |
+
+Phase 3 is the first useful headless simulation platform; phase 4 adds observation UI.
+Phase 5 can precede UI work if backend correctness is the priority. Phases 5â€“6 are required
+before advertising ambiguous or out-of-order outcomes. Each phase should be a small,
+reviewable change with its own necessary migrations and measured test evidence.
+
+Recommended first implementation task: phase 0 followed by run isolation/profile foundation.
+Keep advanced configuration controls unavailable until prerequisites are implemented.
+
+## 15. Non-goals and chosen defaults
+
+No microservices, Kafka, Redis, Kubernetes, broker, real gateway/money, customer accounts,
+ticket-delivery product or virtual browser fleet. PostgreSQL outbox/due-work tables provide
+local durability without separate infrastructure. The UI configures experiments and displays
+evidence; it never invents a successful booking.
+
+Chosen defaults: dedicated simulation database, one active run, HTTP-only virtual users and
+webhooks, real database time, seeded inputs rather than deterministic races, persistent
+committed facts, read-only verification and explicit recovery. These are proposed features;
+the current mock provider does not already implement the advanced controls described here.
+
+## 16. Implemented foundation — 10 December 2026
+
+This section supersedes earlier findings that provider persistence and the competing-capture
+correction are unimplemented. Other sections remain the architectural target; this delivery
+does not include an engine, frontend, SSE publisher or correctness-report verifier.
+
+### 16.1 Database/run boundary and lifecycle
+
+`config/runtime.js` resolves development/test/simulation profiles before pool construction.
+Simulation requires exactly `ticket_booking_simulation`, agrees with any DATABASE_URL,
+forbids production and checks actual `current_database()`. Development refuses reserved
+test/simulation databases. `server.js` verifies imported app instances before data access;
+`index.js` verifies before listening. The test-only simulation app factory is restricted to
+NODE_ENV=test and the existing guarded test pool.
+
+The simulation profile uses `.env.simulation`, `start:simulation`, `migrate:simulation`,
+and loopback binding. A lifetime PostgreSQL advisory lock admits one application instance.
+It is not a new service or infrastructure dependency. A database role restricted to simulation
+is recommended, but was not automatically provisioned.
+
+Scenarios have UUIDs and immutable validated configuration. Runs have UUIDs, immutable
+scenario snapshots, capability hashes and lifecycle/timestamps. Scenario/run creation is
+not yet idempotent: each successful POST creates a new resource. Prepare/stop are repeat-safe.
+There is no engine start endpoint or fabricated COMPLETED result.
+
+Manual prepare enables normal HTTP fixture/application operations. The active-run partial
+index permits one PREPARING/RUNNING/STOPPING run. Fixture capacity/price must match the
+snapshot. Only the fixture event stores ownership; dependent entities derive it relationally.
+Triggers reject ownership changes and unscoped events in the simulation database. They also
+prevent simulation records in ordinary development databases.
+
+Controls use a private operator token. Application requests require a separate run token
+and run ID, with membership enforcement for list/read/write operations. Encoded and alternative
+numeric URL forms cannot bypass the ownership lookup. Webhooks independently authenticate
+their bytes and derive run identity from the persisted payment/order.
+
+Stop rejects new work and stays STOPPING while PENDING bookings, INITIATING/PENDING payments
+or unprocessed durable provider events exist. It does not cancel holds, infer failures or
+refund. Cancellation, expiration and verified payment handling can drain existing work;
+repeat stop then makes it STOPPED. Domain mutations share-lock the run row and stop exclusively
+locks it before checking pending work. This serializes terminal decisions with admitted writes.
+
+Startup marks unfinished active runs INTERRUPTED after acquiring the instance lock. Explicit
+run recovery changes INTERRUPTED to STOPPING, admitting only draining/recovery work. STOPPED
+and INTERRUPTED describe execution lifecycle, not a correctness-verification verdict.
+
+### 16.2 Durable provider and explicit recovery
+
+`mockPaymentProvider.js` remains a pure generator/verifier. `mockProviderStore.js` persists
+immutable orders/events in separate provider transactions. Stable request key is
+`payment:<local-payment-id>`; retry verifies price, currency and run against stored evidence.
+Migration backfills existing local mock-order references without changing legacy providers.
+
+One signed event is retained per order/outcome. Repeating SUCCESS/FAILURE replays identical
+bytes and ID. FAILURE followed by SUCCESS is deliberately supported for late-success tests;
+failure after capture cannot reverse it. This adjusts the earlier proposed single-outcome
+default to preserve manual testing capability without implementing a scripting engine.
+Signatures persist with their bytes. Key rotation/versioning is not implemented; if the
+configured secret changes, old unverifiable events remain unapplied rather than bypassing
+authenticity during recovery.
+
+`paymentRecoveryService.js` is an explicit workflow, not part of ordinary initiation:
+
+1. Lookup durable acceptance by stable key and compare amount/currency/run/order reference.
+2. Under normal locks, attach known acceptance to INITIATING as PENDING.
+3. Replay existing signed notifications through `receivePaymentEvent`.
+4. Persist the recovery outcome in `payment_recovery_attempts`.
+
+Unknown initiation errors retain INITIATING and return 202. Missing provider evidence returns
+`acceptance_unknown`; known order/no event returns `awaiting_provider_event`. Neither is
+converted to failure or success. Recovery generates no outcome, performs no refund and
+does not use age alone as evidence. It is idempotent under concurrency and cannot target
+another run's payment. Terminal payment states remain unchanged.
+
+### 16.3 Competing-payment correction
+
+`booking_payment_guards` records selected and fulfilled attempts with composite foreign keys
+ensuring booking correlation. Lock order is seat -> booking -> guard -> payment. Separate
+partial indexes enforce one INITIATING/PENDING attempt and one SUCCEEDED payment per booking.
+The guard permits replacement only after the selected attempt fails and before fulfillment.
+All price/currency/idempotency/provider-reference constraints remain. A new unique partial
+confirmed-booking-per-seat index audits existing rows and adds database protection.
+
+After failed A and selected B, capture A becomes REFUND_REQUIRED with a durable unique capture
+record; B stays unchanged and its booking is not expired merely because A was superseded.
+B can confirm a still-valid hold. Duplicate events cannot create duplicate liability.
+Expired/cancelled captures also require review. `payment_captures` distinguishes APPLIED,
+REFUND_REQUIRED and existing REFUNDED evidence. No automatic refund action was added.
+
+The old broad index was removed only after replacement constraints/guards were installed.
+Conflicting historical data aborts the migration; errors are not swallowed or silently repaired.
+
+### 16.4 Instrumentation and contract cleanup
+
+AFTER triggers record real event/seat/booking/payment creation and status changes in
+`domain_event_outbox` within the domain transaction. Rollback leaves no committed fact.
+Records contain entity/run identity, operation, old/new status and DB time, not emails or
+secrets. This is foundational instrumentation: request attempts/causal request IDs, SSE
+publication sequence, consumer replay and stored verification reports remain unimplemented.
+BIGSERIAL outbox IDs must not be used directly as future SSE replay cursors.
+
+Existing endpoints and fields are preserved, with these explicit contract corrections:
+
+- Unknown provider acceptance returns 202 INITIATING rather than false FAILED/502.
+- Repeated same-outcome simulation returns `duplicate_event` from durable replay.
+- Same event ID with different signed bytes returns 409.
+- Malformed JSON/missing bodies and overflowing payment/booking IDs return JSON 400.
+- Errors add `code` and `request_id`; requests receive `x-request-id`.
+- Failure after capture retains legacy `payment_failed` but adds `ignored` and `payment_status`.
+
+Added `GET /events/:eventId/seats?afterId=&limit=` with stable ID pagination (limit <=500).
+Event price/name/venue validation now matches DB bounds. Existing hold logic/tests are intact.
+Full route service extraction, optional hold/event idempotency, and retirement of legacy
+internal payment-free confirmation helpers remain separate tasks. No HTTP confirmation
+bypass exists. The old integration guide is marked historical and directs readers to current docs.
+
+### 16.5 Implemented control API
+
+These controls require simulation profile and `x-simulation-control-token`. Local server tokens
+are used now; the planned frontend cookie/session flow is not implemented.
+
+| Endpoint | Implemented response/behavior |
+| --- | --- |
+| `GET /simulation/capabilities` | Foundation capabilities; engine/frontend explicitly false |
+| `POST /simulation/scenarios` | `{name,config}` -> 201 immutable scenario; invalid config 422 |
+| `GET /simulation/scenarios/:id` | Saved scenario |
+| `POST /simulation/runs` | `{scenario_id}` -> 201 `{run,run_token}`; only hash persists |
+| `GET /simulation/runs/:id` | Snapshot/state/timestamps, without capability hash |
+| `POST /simulation/runs/:id/prepare` | CREATED -> PREPARING, no virtual users |
+| `POST /simulation/runs/:id/stop` | 202 STOPPING if unresolved; 200 STOPPED when drained |
+| `POST /simulation/runs/:id/recovery` | INTERRUPTED -> STOPPING for explicit recovery |
+| `POST /simulation/runs/:id/payments/:paymentId/recover` | Recover one owned payment; wrong run 404 |
+
+Implemented saved config is narrower than the future section 6 schema:
+
+```json
+{"schemaVersion":1,"fixture":{"capacity":1,"pricePaise":10000},"payment":{"outcome":"SUCCESS"}}
+```
+
+Unknown fields are rejected. Capacity is 1–1,000, price is positive PostgreSQL INTEGER and
+outcome is SUCCESS/FAILURE. The outcome is metadata, not automatically executed. README
+contains setup and complete manual examples. There are no engine start, schedule, SSE,
+results, cleanup or scenario-update APIs in this delivery.
+
+### 16.6 Migrations and verification
+
+| Migration | Changes |
+| --- | --- |
+| `1792100000000_simulation-foundation.js` | Scenarios/runs, fixture scope, ownership/lifecycle guards, committed-transition outbox |
+| `1792200000000_durable-mock-provider.js` | Provider order/event persistence and mock-order backfill, webhook identity hash/correlation, recovery log |
+| `1792300000000_competing-payment-captures.js` | Selected-attempt/capture ledger/backfill, replacement pending/success indexes, confirmed-seat uniqueness |
+| `1792400000000_interrupted-run-recovery.js` | Explicit INTERRUPTED -> STOPPING transition |
+
+Historical migrations were not edited. Foundation/provider downgrades refuse live run/event
+evidence deletion. Payment downgrade creates the old unique index first and fails if legitimate
+new data cannot satisfy it. The recovery-transition downgrade intentionally leaves its additive
+capability until foundation removal; it is not a full restoration of preceding lifecycle rules.
+
+Migrations were applied to the test database and a newly created `ticket_booking_simulation`
+database on the existing PostgreSQL server. Development was not migrated or used for simulation
+data. Development users must run `npm run migrate:dev` before using the updated application.
+
+Verification covers the original booking/hold/payment suite plus immutable scenarios/runs,
+constraints, run ownership/capabilities and URL bypasses, concurrent stop admission, separate
+process provider persistence, competing/late captures, conservative/concurrent recovery,
+event identity conflicts, rollback-safe evidence, interrupted runs and instance locking.
+
+A real HTTP smoke check against the dedicated simulation database passed scoped fixture
+creation/seat discovery, missing-capability rejection, DB rejection of unscoped inserts,
+absence of matching run data in the test database, and terminal stop. Its fixtures were removed
+by exact IDs. This did not run an engine or produce a correctness-verification report.
+
+Final verification command: `npm test` (real PostgreSQL integration tests).
+
+```text
+Test Suites: 7 passed, 7 total
+Tests:       88 passed, 88 total
+Snapshots:   0 total
+Time:        6.934 s
+```
+
+`git diff --check` passed. Existing hold route/test files have no changes in this delivery.
+The initial regression run had two expected failures (old duplicate outcome and old 500
+expectation); both were replaced with assertions for the implemented durable/consistent behavior.
+The final results above include all added constraints, concurrency and recovery coverage.
+
+### 16.7 Remaining work and next task
+
+Remaining: engine/scheduler, frontend/auth sessions, SSE publication/replay, read-only invariant
+verifier and durable reports, automatic recovery, configurable faults, retention/cleanup,
+request-level tracing, hold/fixture idempotency, service extraction and retirement of internal
+payment-free confirmation helpers. Privileged local tokens are not public multi-user auth.
+
+Next: implement the read-only invariant verifier and report revisions, then HTTP-only
+orchestration. Advanced fault controls require delivery scheduling and the matching
+recovery/verification coverage before they are exposed.
+
+## 17. Implemented HTTP simulation engine (10 December 2026)
+
+This delivery implements HTTP orchestration before the full invariant verifier at the user's
+request. It reuses existing scenarios, runs, capabilities, lifecycle, dedicated database and
+outbox. There is no second run-management system, frontend, SSE or external payment provider.
+Section 6 remains a future design; the executable contract below is deliberately narrower.
+
+### 17.1 Modules and boundaries
+
+| Module | Responsibility |
+| --- | --- |
+| `simulation/scenarioSchema.js` | Strict versioned validation, bounded workload, default resolution |
+| `simulation/engine.js` | Claim existing run, fixed worker pool, real booking/payment journeys, stop and finalization |
+| `simulation/scheduling.js` | Seeded seat/arrival selection and interruptible delays |
+| `simulation/httpClient.js` | Actual loopback fetch, timeouts, capability headers, dispatch/completion recording |
+| `simulation/recorder.js` | Transactional user/request progress and engine observations in the existing outbox |
+| `simulation/runObservation.js` | Read-only persisted pending/confirmed booking, payment and provider-event counts |
+| Existing `runService.js`, `lifecycle.js`, `routes.js` | Scenario/run ownership, lifecycle, startup interruption, controls and trace reads |
+
+An executor registry tracks active promises inside the application process; it is not persistent
+run state. PostgreSQL remains authoritative. Existing instance locking prevents two normal
+simulation servers sharing the simulation database. Start validates actual database identity
+and probes the backend over HTTP. The target is derived from the receiving socket's local port,
+never a caller-supplied URL or Host header. Production/profile and capability checks remain.
+
+Only execution metadata is written by orchestration. Fixture creation, holds, booking reads,
+payment initiation, event generation, webhook delivery, cancellation when explicitly configured,
+and final reads all use real backend HTTP endpoints. Database observation never manufactures
+booking/payment results or deletes application records.
+
+### 17.2 Executable scenario contract
+
+Version 1 scenarios remain valid and immutable. At start, resolve them to version 2 defaults
+and persist that resolved configuration separately as `simulation_runs.execution_config`.
+Version 2 accepts the following keys; unknown fields and advanced payment settings return 422.
+
+| Field | Default | Bounds / supported values |
+| --- | --- | --- |
+| `schemaVersion` | Required | 1 (legacy) or 2 |
+| `fixture.capacity` | Required | Integer 1–1,000 |
+| `fixture.pricePaise` | Required | Integer 1–2,147,483,647 |
+| `payment.outcome` | Required | SUCCESS, FAILURE |
+| `payment.enabled` | true | Boolean |
+| `users.count` | 1 | Integer 1–1,000 |
+| `users.requestsPerUser` | 1 | Integer 1–100 booking journeys |
+| `seatSelection` | same | same, random, sequential, distributed |
+| `arrivals.mode` | simultaneous | simultaneous, batch, staggered, randomized |
+| `arrivals.batchSize` | 10 | Integer 1–1,000 |
+| `arrivals.batchDelayMs` | 100 | Integer 0–600,000 |
+| `arrivals.intervalMs` | 100 | Integer 0–600,000 |
+| `arrivals.windowMs` | 1,000 | Integer 0–600,000 |
+| `execution.maxConcurrentRequests` | 5 | Integer 1–100 |
+| `execution.perUserRequestDelayMs` | 0 | Integer 0–60,000 |
+| `execution.requestTimeoutMs` | 3,000 | Integer 10–30,000 |
+| `execution.maxDurationMs` | 60,000 | Integer 50–600,000 |
+| `execution.drainTimeoutMs` | 2,000 | Integer 0–120,000 |
+| `retry.onConflict` | false | Boolean |
+| `retry.maxRetries` | 0 | Integer 0–10 |
+| `retry.intervalMs` | 100 | Integer 0–60,000 |
+| `releasePendingHolds` | false | Explicit normal-flow cancellation of pending bookings |
+| `seed` | simulation-v1 | String 1–100 characters |
+
+`requestsPerUser` means logical booking journeys, not raw network calls. Every ancillary call
+and retry has its own persistent request trace. Each user executes journeys serially. The
+conservative estimated request budget and runtime ceiling are both 10,000 calls/run; therefore
+not all combinations of individual maximum values are admissible.
+
+Same-seat selection uses the first seat. Sequential selection starts each user at the first
+seat and advances by journey/retry. Distributed selection starts at the user's ordinal and
+strides by user count per journey/retry, modulo seat count. Random selection is keyed by seed,
+user ordinal, journey and retry. Randomized arrivals use reproducible per-user offsets. These
+make inputs reproducible, not the winning order of concurrent database transactions.
+
+Arrival offsets are earliest eligibility relative to the start of user execution. Batch arrival
+uses floor(user ordinal / batch size) times batch delay; staggered uses ordinal times interval;
+simultaneous uses zero. A fixed pool of at most `maxConcurrentRequests` user workers prevents
+unbounded promises. Each worker has at most one HTTP call outstanding and retains its slot
+during delays/recording. This can underutilize the HTTP limit but never intentionally exceeds it.
+Requests aborted by timeout may still execute on the server; client limits cannot cancel a
+committed transaction or guarantee a cap on lingering server operations.
+
+### 17.3 Execution and payment lifecycle
+
+1. Claim CREATED/PREPARING under the existing run row lock, validate capability/configuration,
+   persist resolved settings and UUID virtual users. Repeated start does not launch users again.
+2. Probe database identity and discover/create the scoped fixture over HTTP; enumerate seats.
+3. Transition to RUNNING and record RUN_STARTED transactionally. Dispatch eligible users through
+   the bounded pool; each user has an independent monotonically increasing request sequence.
+4. Select seat, POST hold and GET actual booking. Only allowlisted hold-conflict 409 responses
+   are eligible for configured retries. Unknown acceptance is not retried.
+5. If enabled, initiate payment with a stable per-run/user/journey idempotency key. Generate
+   the existing SUCCESS/FAILURE event with `delivery:"manual"`, then POST its exact signed
+   body to the mock webhook over HTTP. Retrieve booking and payment again.
+6. Mark an observed journey CONFIRMED only when the booking response is CONFIRMED and payment
+   response is SUCCEEDED. Failure remains unconfirmed. Optional `releasePendingHolds` performs
+   real cancellation and rereads the booking during normal execution; it is not stop cleanup.
+7. Persist per-journey outcomes, aggregate user result and counters. Mixed results are PARTIAL.
+   Join workers and inspect persisted state before finalizing the existing run.
+
+Manual event generation is an additive transport option on the existing protected mock endpoint;
+default immediate processing remains compatible. It returns durable event ID, exact raw body and
+signature, but these signed bytes/signature are never written to engine traces. No new provider
+outcomes, probability, latency or delivery-fault behavior was added.
+
+### 17.4 Controls, traces and committed events
+
+All simulation controls retain `x-simulation-control-token` authentication. Start additionally
+requires `x-simulation-run-token`; regular application calls retain both run headers. README
+contains complete PowerShell scenario/create/start/inspect/stop examples.
+
+| Endpoint | Contract |
+| --- | --- |
+| `GET /simulation/capabilities` | schemaVersion 2, engine true, frontend false |
+| `POST /simulation/runs/:id/start` | 202 `{run}`; scoped execution of the saved scenario |
+| `GET /simulation/runs/:id` | Existing run plus durable execution settings/counters/summary |
+| `GET /simulation/runs/:id/users` | `{items,nextCursor}` persistent users and journey results |
+| `GET /simulation/runs/:id/requests` | `{items,nextCursor}` redacted request attempts |
+| `GET /simulation/runs/:id/events` | `{items,nextCursor}` application and engine outbox observations |
+| `POST /simulation/runs/:id/stop` | Existing stop control now also signals active executor |
+| `POST /payments/:paymentId/simulate` | Optional `delivery:"manual"`; existing mock/run authentication |
+
+Trace endpoints accept `limit` 1–500 (default 100) and numeric `after` returned as `nextCursor`.
+Inspect a settled run for a complete record: outbox IDs remain unsuitable as lossless live/SSE
+cursors because transaction commit order can differ. No SSE or stream contract is introduced.
+
+Each request stores user/run, journey/sequence, selected seat, method/path, dispatch/completion
+timestamps, status, retry count, booking/payment references and an allowlisted response summary
+or transport failure. Setup requests have no virtual user. User rows preserve start/finish,
+aggregate outcome, failure reason and journey results. No emails, authorization headers, run
+tokens, webhook signatures or raw provider payloads enter these traces.
+
+Engine observations use `source=engine`, `operation=OBSERVED` in the existing outbox. Metadata
+and corresponding observations commit together. Existing database triggers still record actual
+domain transitions; engine observations represent what HTTP clients saw, not a replacement for
+those transitions. Event types include RUN_STARTED, USER_STARTED, REQUEST_DISPATCHED,
+REQUEST_COMPLETED, HOLD_CREATED, BOOKING_CREATED, PAYMENT_INITIATED, PAYMENT_SUCCEEDED,
+PAYMENT_FAILED, RETRY_SCHEDULED, USER_COMPLETED/FAILED/STOPPED, RUN_STOP_REQUESTED,
+RUN_STOPPED/COMPLETED/INTERRUPTED/FAILED. No lock-acquisition events are invented.
+
+### 17.5 Stop, interruption and recovery policy
+
+Stop, execution deadline and graceful shutdown prevent new users/calls and abort client fetches
+where possible. Workers are joined before finalization; no application data is deleted. The
+deadline bounds scheduling, not the additional bounded drain or database availability. During
+drain the engine only reads pending bookings/payments and undelivered durable provider evidence.
+Finalization locks the run and rereads those counts to coordinate with domain-write guards.
+
+- COMPLETED: normal execution ended with no unresolved persisted work or transport ambiguity.
+  User conflicts/failures can still exist; COMPLETED is not an invariant-verification verdict.
+- STOPPED: explicitly stopped/deadline reached, with settled work.
+- INTERRUPTED: pending/ambiguous work remains; preserve evidence for explicit reconciliation.
+- FAILED: internal execution error with no remaining unresolved work.
+
+Startup marks unfinished active runs, users and outstanding request records INTERRUPTED.
+An unobserved response does not acquire an invented completion timestamp or HTTP status. There
+is no automatic replay/resumption of users. Existing explicit `/recovery` reopens INTERRUPTED
+into STOPPING; normal cancellation, known-event delivery/payment recovery and final `/stop`
+remain available. Closed-run holds are skipped by the expiration worker so preserved evidence
+does not block expiration of other active/ordinary holds. Reopening permits expiration again.
+This integration does not change existing hold admission or seat-allocation semantics.
+
+### 17.6 Migration, compatibility and verification
+
+New migration `1792500000000_http-simulation-engine.js` adds execution metadata/counters to
+existing runs, `simulation_users`, `simulation_request_attempts`, and source/type/user/request/
+payload fields to the existing outbox. Unique user ordinals and request sequences, composite
+run/user foreign keys, checks and query indexes preserve isolation. The lifecycle trigger is
+extended to protect execution configuration and require engine completion metadata for the
+RUNNING-to-COMPLETED transition. No historical migration or application table was recreated.
+The downgrade deliberately refuses to destroy durable execution evidence.
+
+Migration applied successfully to `ticket_booking_test` and `ticket_booking_simulation`.
+Ordinary development was not migrated or used for simulation fixtures. Existing v1 scenarios,
+manual prepare/recovery controls and immediate mock event delivery remain supported. No existing
+hold route/test files were changed. Expiration service changes only integrate closed-run retention.
+
+`tests/engine.test.js` uses actual loopback HTTP against the real application and PostgreSQL.
+Coverage includes one-seat contention, distinct seats, all seat/arrival strategies, measured
+concurrency bounds, per-user delay, bounded conflict retries, response timeout after a committed
+hold, stop/deadline, in-flight stop, success/failure payments, trace redaction/correlation,
+capabilities/isolation, repeat start, configuration bounds, and a separately spawned process
+terminated with a request in flight followed by explicit partial-result recovery. It also tests
+that retained interrupted holds do not block active expiration. Existing tests remain included.
+
+Final full-suite command: `npm test`.
+
+```text
+Test Suites: 8 passed, 8 total
+Tests:       106 passed, 106 total
+Snapshots:   0 total
+Time:        11.154 s
+```
+
+A separate real HTTP smoke run against the dedicated simulation database completed four users,
+32 HTTP calls and four confirmed bookings with peak client concurrency two. Its exact fixtures
+were removed afterward; no ordinary development data was used. This is functional evidence,
+not a benchmark or full invariant report.
+
+### 17.7 Remaining work and recommended next phase
+
+Next implement the read-only invariant verifier and versioned persisted reports: correlate each
+trace with final bookings/seats/payments/captures, check uniqueness/ownership/conservation and
+surface unresolved evidence. Current summaries contain persisted counts, not those proofs.
+Then implement an ordered committed-event publication/replay contract for SSE before the React
+scenario/monitoring/investigation frontend. Advanced provider faults follow matching recovery
+and verification coverage. Automatic script resume, browser authentication, retention cleanup,
+hold/fixture idempotency and broad service extraction remain separate tasks.
+
+## 18. Read-only verification and durable results (11 December 2026)
+
+This delivery adds explicit, repeatable verification to the existing run foundation. Engine
+execution and run lifecycle remain unchanged. There is no automatic repair, frontend or SSE.
+The earlier engine counters and HTTP responses remain observations, not correctness proofs.
+
+### 18.1 Architecture and snapshot consistency
+
+- `simulation/verificationSnapshot.js` opens a REPEATABLE READ, READ ONLY PostgreSQL transaction,
+  validates the isolated database/profile and requires a terminal run. It reads scoped seats,
+  bookings, payments, selected-attempt guards, capture ledger, provider/webhook evidence,
+  users, requests and committed history from one consistent MVCC snapshot.
+- `simulation/verificationRules.js` evaluates that snapshot without database access or mutation.
+  Rules return stable IDs, names, status, explanation, relevant IDs, supporting violations and
+  verification timestamp. The complete redacted snapshot is stored alongside the checks so
+  historical PASS and FAIL findings remain inspectable.
+- `simulation/verificationService.js` computes result metrics from actual rows and inserts a
+  new immutable report with UUID, verifier version, snapshot timestamp and creation timestamp.
+  Snapshot reading and report insertion use separate transactions: the application read
+  transaction cannot write. A recovery concurrent with verification cannot change the archived
+  snapshot; a later attempt observes the newer state.
+- `simulation/routes.js` exposes protected creation/list/detail/filter APIs. There is no
+  verification worker, background verification or parallel run-management system.
+
+Only report rows are written. No application, provider, outbox, trace or run rows are repaired,
+updated or removed. A read/evaluation/persistence error does not produce a success report;
+successful attempts are recorded separately and old evidence is never overwritten. Failed
+infrastructure calls currently have no durable attempt-error record.
+
+### 18.2 Implemented verification rules
+
+| Rule IDs | Persisted evidence / behavior |
+| --- | --- |
+| `seat.unique_confirmation`, `seat.booked` | At most one confirmed booking per seat; BOOKED requires exactly one confirmation and no hold deadline |
+| `seat.available`, `seat.held` | AVAILABLE has no pending/confirmed booking or deadline; HELD has exactly one pending booking with matching deadline and no confirmation |
+| `seat.expiration` | Overdue HELD reservation is a warning for asynchronous expiration or explicit recovery |
+| `booking.association`, `booking.closed_reservation` | Pending/confirmed booking agrees with its seat; closed booking must not be the sole owner of an active reservation; legitimate seat reuse by a later booking is allowed |
+| `booking.transitions`, `booking.history` | INSERT PENDING then PENDING -> CONFIRMED/CANCELLED/EXPIRED; chain/final-state agreement; missing insertion history is a warning |
+| `booking.unresolved` | Pending bookings make the result inconclusive, without mutation |
+| `payment.amount` | Amount/INR agree with database event price and durable provider order |
+| `payment.confirmation` | Confirmed booking has one SUCCEEDED selected/fulfilled payment and an APPLIED capture; failed payments cannot fulfill it |
+| `payment.captures` | Capture amount/currency/provider payment identity, processed success event, disposition and booking state agree; successful event received after the hold deadline cannot fulfill the booking |
+| `payment.selected` | Superseded attempts cannot remain active/successful; fulfillment guard must identify a successful attempt |
+| `payment.duplicate_effects` | No repeated booking confirmation or terminal payment capture transition in committed history |
+| `payment.event_correlation` | Provider event, order, local payment, processed event type and exact-payload hash match |
+| `payment.unresolved` | Initiating/pending payments, refund obligations and undelivered generated events are warnings |
+| `simulation.correlation` | User/journey/request references belong to this run and agree with seat/booking/payment associations, response references and endpoint IDs; domain history/provider ownership is scoped |
+| `simulation.outcomes` | Aggregate user summary and individual claimed outcomes agree with persisted state and correlated HTTP evidence; configured journeys are accounted for |
+| `simulation.interrupted_success` | No confirmed journey contains uncompleted/ambiguous requests; interrupted users cannot claim confirmation |
+| `simulation.historical_outcomes` | Earlier held/failed/refund observations that changed later are warnings when supported by transition history |
+| `simulation.trace_timing`, `simulation.partial` | Response status/timestamps are coherent; incomplete users/requests or absent engine execution produce warnings |
+
+FAIL means an observed contradiction. WARNING means unresolved work or insufficient evidence;
+it must not be presented as verified correctness. PASS means no violation found by that rule in
+this snapshot, not proof of all possible properties. Normal expected conflicts or payment failures
+do not by themselves constitute correctness failures.
+
+Important interpretation boundaries:
+
+- Bookings have no FAILED state and no independently stored amount/currency. Pricing compares
+  payment/provider values to the current persisted event price and INR business rule.
+- Terminal bookings can retain historical hold timestamps; those alone are not active reservations.
+  An expired/cancelled booking may share a seat legitimately reallocated to a newer booking.
+- The outbox contains committed state transitions but not per-transition causative webhook IDs.
+  Duplicate-effect detection and webhook/capture correlation cannot prove every delivery's
+  causal history. Provider signatures/raw bodies are not exposed or copied into reports. The
+  verifier compares durable payload hashes; it does not reinterpret historical signatures using
+  a potentially rotated current secret.
+- Capture ledger creation can occur just after a valid decision near the deadline; the definite
+  late-receipt check uses the webhook receipt timestamp, not an invented decision timestamp.
+- Interrupted holds are retained by design. Overdue or unresolved work is surfaced without
+  violating the foundation's explicit recovery policy.
+
+### 18.3 Durable results and investigation API
+
+New migration `1792600000000_verification-reports.js` adds `simulation_verifications` with a
+run foreign key, verifier version, timestamps, summary/check/evidence JSONB and run/time index.
+UPDATE/DELETE are rejected by a database trigger. Run deletion cannot cascade away reports.
+Downgrade refuses evidence destruction; future retention requires an explicit archival migration.
+No historical migrations, booking/payment constraints or runtime behavior were changed.
+
+All endpoints require the existing simulation control token; production and ordinary development
+profiles cannot expose these controls. Verification is available for COMPLETED, INTERRUPTED,
+STOPPED and FAILED. Active/CREATED runs return 409.
+
+| Endpoint | Response |
+| --- | --- |
+| `POST /simulation/runs/:id/verifications` | 201 `{report}` containing immutable attempt identity, summary and checks; every invocation creates a new report |
+| `GET /simulation/runs/:id/verifications?limit=100&offset=0` | `{items}` attempt summaries, newest first; limit 1–500 |
+| `GET /simulation/runs/:id/verifications/:verificationId` | `{report}` including full redacted historical evidence |
+| `GET /simulation/runs/:id/verifications/:verificationId/checks?status=FAIL&check_id=payment.amount` | `{items}` filtered checks; either filter is optional |
+
+Wrong-run reports and missing records return 404. Existing current-state `/users`, `/requests`,
+and `/events` remain available; report evidence provides archived associated bookings/payments,
+traces and backend history. Reports omit user emails, capability hashes/tokens, idempotency keys,
+provider signatures and raw signed payloads. References to foreign records identify the bad
+reference without returning the other run's application data. README contains runnable examples.
+
+### 18.4 Metric definitions
+
+Results derive counts from persisted rows, never copied engine counters. Summaries contain:
+total/completed/failed/interrupted users; dispatched/successful/failed/unresolved HTTP requests;
+dispatched retry attempts; confirmed/failed/expired/cancelled/pending bookings; successful/failed/
+pending-or-unresolved payments and refund obligations; response duration statistics; check totals.
+
+`failed_bookings` counts non-confirmed bookings having a FAILED payment, and can overlap expired
+or cancelled counts. It is explicitly labeled as a derived metric. Stopped/not-started users count
+as interrupted. INITIATING/PENDING/REFUND_REQUIRED count as unresolved payments. Unknown transport
+failures remain recorded without assuming server rollback. Missing responses are separately counted
+as unresolved HTTP requests; these can overlap transport-failure counts. Retry count is the number
+of dispatched retry attempts, not the sum of their ordinal values.
+
+Response min/max/mean/p50/p95/p99 use observed client wall-clock dispatch/completion differences,
+excluding missing, negative and transport-ambiguous samples. These are client response durations,
+not database lock timings or monotonic-clock performance measurements.
+
+The report separates `execution` (run status/COMPLETED), `business` (persisted confirmations and
+journey counts), and `correctness` (PASS/FAIL/WARNING). Overall outcome is INCORRECT if any check
+fails, INCONCLUSIVE if warnings remain, VERIFIED for a completed passing execution, or
+VERIFIED_PARTIAL_EXECUTION for a non-completed passing execution. Report verdicts never change
+run lifecycle status. A completed run with intentional failures may still be correct.
+
+### 18.5 Verification performed
+
+The migration was applied to both `ticket_booking_test` and `ticket_booking_simulation` on the
+existing PostgreSQL instance. Ordinary development data was not migrated or used. Functional
+verification tests run against the dedicated test database and actual loopback application HTTP.
+
+`tests/verification.test.js` adds 21 integration tests for valid runs, schema-enforced rejection
+of double confirmation, invalid seat/booking combinations, payment amount mismatch, missing or
+failed payment confirmation, false user summaries, interrupted success, cross-run references,
+repeat immutable evidence, unchanged application/trace snapshots, investigation/auth APIs,
+expected failed payments, missing/duplicate history, late cancelled/expired captures, superseded
+captures, repeated delivery and legitimate seat reuse. Test-only corruption temporarily disables
+terminal mutation guards transactionally; it does not remove uniqueness constraints. Test-owned
+report cleanup explicitly disables only the report deletion trigger inside its cleanup transaction.
+No runtime path has those capabilities.
+
+Final full-suite command: `npm test`.
+
+```text
+Test Suites: 9 passed, 9 total
+Tests:       127 passed, 127 total
+Snapshots:   0 total
+Time:        12.354 s
+```
+
+Earlier focused runs exposed a test fixture violating the seat deadline constraint and a parameter
+cast ambiguity; the fixtures were corrected without changing working booking/payment behavior.
+All original engine, booking, hold, payment and foundation tests remain in the full suite.
+
+### 18.6 Remaining work
+
+Next define ordered committed-event publication/replay for SSE, including visibility of new
+verification attempts, before building the React monitoring/investigation UI. Numeric outbox IDs
+still are not safe lossless SSE cursors. Advanced provider fault controls, durable automatic
+resume, browser authentication, report retention/archival, and durable verifier infrastructure-error
+attempt logs remain separate tasks. Reports are explicit historical checks, not continuous
+monitoring, automatic repair or a tamper-proof audit against privileged database administrators.

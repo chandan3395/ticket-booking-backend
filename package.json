@@ -11,7 +11,10 @@
     "migrate:down": "node-pg-migrate down",
     "migrate:dev": "node scripts/migrate.mjs up",
     "migrate:test": "node scripts/migrate.mjs up --test",
-    "payments:refund-queue": "node scripts/list-refund-required.js"
+    "payments:refund-queue": "node scripts/list-refund-required.js",
+    "start:simulation": "node scripts/start-simulation.js",
+    "migrate:simulation": "node scripts/migrate.mjs up --simulation",
+    "payments:recover": "node scripts/recover-payment.js"
   },
   "keywords": [
     "ticket-booking",

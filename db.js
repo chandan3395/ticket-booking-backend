@@ -1,8 +1,6 @@
 const { Pool } = require("pg");
 
-if (process.env.NODE_ENV !== "test") {
-  require("dotenv").config();
-}
+const runtime = require("./config/runtime").loadConfig();
 
 const poolConfig =
   process.env.NODE_ENV === "test"
@@ -35,4 +33,17 @@ pool.on("error", (err) => {
   console.error("Unexpected idle database connection error:", err);
 });
 
+// Verify the actual server target before serving requests, including imported apps.
+let verified;
+pool.verifyDatabase = () => {
+  if (!verified) verified = pool.query("SELECT current_database() AS name").then(({ rows }) => {
+    if (runtime.database && rows[0].name !== runtime.database) throw new Error("Connected database differs from configured target");
+    if (runtime.profile === "development" && ["ticket_booking_test", "ticket_booking_simulation"].includes(rows[0].name)) {
+      throw new Error("Development connected to a reserved database");
+    }
+    return rows[0].name;
+  }).catch(error => { verified = undefined; throw error; });
+  return verified;
+};
+pool.runtime = runtime;
 module.exports = pool;

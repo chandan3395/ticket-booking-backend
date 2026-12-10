@@ -1,5 +1,7 @@
+const crypto = require("node:crypto");
 const pool = require("../db");
 const mockProvider = require("./mockPaymentProvider");
+const providerStore = require("./mockProviderStore");
 
 function publicPayment(payment) {
   return {
@@ -85,7 +87,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
     );
     const bookingResult = await client.query(
       `SELECT b.id, b.seat_id, b.status, b.hold_expires_at,
-              e.price_paise
+              e.price_paise, e.simulation_run_id
        FROM bookings b
        JOIN seats s ON s.id = b.seat_id
        JOIN events e ON e.id = s.event_id
@@ -121,6 +123,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
       return { outcome: "hold_expired" };
     }
 
+    await client.query("SELECT booking_id FROM booking_payment_guards WHERE booking_id=$1 FOR UPDATE", [bookingId]);
     const inserted = await client.query(
       `INSERT INTO payments
          (booking_id, amount_paise, currency, status, idempotency_key, provider)
@@ -131,7 +134,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
       [bookingId, booking.price_paise, idempotencyKey]
     );
 
-    payment = inserted.rows[0];
+    payment = { ...inserted.rows[0], run_id: booking.simulation_run_id };
     await client.query("COMMIT");
   } catch (error) {
     try { await client.query("ROLLBACK"); } catch (rollbackError) {
@@ -155,7 +158,7 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
             : undefined,
         };
       }
-      return { outcome: "active_payment_exists" };
+      return { outcome: replay ? "idempotency_key_conflict" : "active_payment_exists" };
     }
     throw error;
   } finally {
@@ -164,7 +167,9 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
 
   // Provider interaction stays outside the transaction; mock creation uses no network.
   try {
-    const order = await mockProvider.createOrder({
+    const order = await providerStore.createOrder({
+      requestKey: `payment:${payment.id}`,
+      runId: payment.run_id,
       amountPaise: payment.amount_paise,
       currency: payment.currency,
     });
@@ -187,14 +192,14 @@ async function createPaymentIntent({ bookingId, idempotencyKey }) {
   } catch (error) {
     await pool.query(
       `UPDATE payments
-       SET status = 'FAILED',
-           failure_reason = $2,
+       SET failure_reason = $2,
            updated_at = clock_timestamp()
        WHERE id = $1 AND status = 'INITIATING'`,
       [payment.id, String(error.message || "Payment order creation failed").slice(0, 500)]
     );
 
-    throw error;
+    // Acceptance may have committed independently. Retain INITIATING until explicit recovery.
+    return { outcome: "existing", payment: await getPayment(payment.id) };
   }
 }
 
@@ -209,7 +214,7 @@ async function getPayment(paymentId) {
   return result.rows[0] ? publicPayment(result.rows[0]) : null;
 }
 
-async function processPaymentEvent({ eventId, eventType, entity }) {
+async function processPaymentEvent({ eventId, eventType, entity, payloadHash }) {
   if (!entity?.order_id || !entity?.id) {
     return { outcome: "unsupported_event" };
   }
@@ -219,7 +224,7 @@ async function processPaymentEvent({ eventId, eventType, entity }) {
   }
 
   // Initial non-locking lookup discovers the seat. All mutating paths then
-  // acquire locks in the same order: seat -> booking -> payment.
+  // acquire locks in the same order: seat -> booking -> guard -> payment.
   const lookup = await pool.query(
     `SELECT p.id, p.booking_id, b.seat_id
      FROM payments p
@@ -248,6 +253,8 @@ async function processPaymentEvent({ eventId, eventType, entity }) {
        FROM bookings WHERE id = $1 FOR UPDATE`,
       [bookingId]
     );
+    const guardResult = await client.query(
+      "SELECT * FROM booking_payment_guards WHERE booking_id=$1 FOR UPDATE", [bookingId]);
     const paymentResult = await client.query(
       `SELECT * FROM payments WHERE id = $1 FOR UPDATE`,
       [paymentId]
@@ -261,18 +268,21 @@ async function processPaymentEvent({ eventId, eventType, entity }) {
     const seat = seatResult.rows[0];
     const booking = bookingResult.rows[0];
     const payment = paymentResult.rows[0];
+    const guard = guardResult.rows[0];
 
     const dedupe = await client.query(
-      `INSERT INTO payment_webhook_events (provider_event_id, event_type)
-       VALUES ($1, $2)
+      `INSERT INTO payment_webhook_events (provider_event_id, event_type, payload_hash, payment_id)
+       VALUES ($1, $2, $3, $4)
        ON CONFLICT (provider_event_id) DO NOTHING
        RETURNING provider_event_id`,
-      [eventId, eventType]
+      [eventId, eventType, payloadHash, paymentId]
     );
 
     if (!dedupe.rowCount) {
       await client.query("COMMIT");
-      return { outcome: "duplicate_event" };
+      const original = await client.query("SELECT payload_hash FROM payment_webhook_events WHERE provider_event_id=$1", [eventId]);
+      return { outcome: original.rows[0]?.payload_hash && original.rows[0].payload_hash !== payloadHash
+        ? "event_identity_conflict" : "duplicate_event" };
     }
 
     const amountMatches = Number(entity.amount) === Number(payment.amount_paise);
@@ -291,7 +301,8 @@ async function processPaymentEvent({ eventId, eventType, entity }) {
     }
 
     if (eventType === "payment.failed") {
-      if (!["SUCCEEDED", "REFUND_REQUIRED", "REFUNDED"].includes(payment.status)) {
+      const ignored = ["SUCCEEDED", "REFUND_REQUIRED", "REFUNDED"].includes(payment.status);
+      if (!ignored) {
         await client.query(
           `UPDATE payments
            SET status = 'FAILED', provider_payment_id = $2,
@@ -301,7 +312,7 @@ async function processPaymentEvent({ eventId, eventType, entity }) {
         );
       }
       await client.query("COMMIT");
-      return { outcome: "payment_failed" };
+      return { outcome: "payment_failed", ignored, payment_status: ignored ? payment.status : "FAILED" };
     }
 
     if (["SUCCEEDED", "REFUND_REQUIRED", "REFUNDED"].includes(payment.status)) {
@@ -311,15 +322,21 @@ async function processPaymentEvent({ eventId, eventType, entity }) {
 
     const timeResult = await client.query("SELECT clock_timestamp() AS now");
     const now = new Date(timeResult.rows[0].now);
+    const selected = Number(guard?.selected_payment_id) === Number(paymentId) && !guard?.fulfilled_payment_id;
     const validHold =
-      booking.status === "PENDING" &&
+      selected && booking.status === "PENDING" &&
       seat.status === "HELD" &&
       seat.hold_expires_at &&
       booking.hold_expires_at &&
       new Date(seat.hold_expires_at) > now &&
       new Date(booking.hold_expires_at) > now;
 
+    await client.query(`INSERT INTO payment_captures(provider_payment_id,payment_id,amount_paise,currency,disposition,reason,event_id)
+      VALUES($1,$2,$3,$4,$5,$6,$7)`, [entity.id,paymentId,payment.amount_paise,payment.currency,
+      validHold ? "APPLIED" : "REFUND_REQUIRED", validHold ? null : "Capture cannot fulfill selected booking",eventId]);
+
     if (validHold) {
+      await client.query("UPDATE booking_payment_guards SET fulfilled_payment_id=$2 WHERE booking_id=$1", [bookingId,paymentId]);
       await client.query(
         `UPDATE bookings SET status = 'CONFIRMED' WHERE id = $1 AND status = 'PENDING'`,
         [bookingId]
@@ -347,10 +364,12 @@ async function processPaymentEvent({ eventId, eventType, entity }) {
        SET status = 'REFUND_REQUIRED', provider_payment_id = $2,
            failure_reason = $3, updated_at = clock_timestamp()
        WHERE id = $1`,
-      [paymentId, entity.id, "Payment captured but booking hold is no longer valid"]
+      [paymentId, entity.id, selected
+        ? "Payment captured but booking hold is no longer valid"
+        : "Capture belongs to a superseded or already fulfilled payment attempt"]
     );
 
-    if (booking.status === "PENDING") {
+    if (booking.status === "PENDING" && (!booking.hold_expires_at || new Date(booking.hold_expires_at) <= now)) {
       await client.query(
         `UPDATE bookings SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'`,
         [bookingId]
@@ -398,10 +417,11 @@ async function receivePaymentEvent({ rawBody, signature }) {
       (entity.error_description !== undefined && typeof entity.error_description !== "string")) {
     return { outcome: "invalid_event" };
   }
-  return processPaymentEvent({ eventId: event.id, eventType: event.type, entity });
+  return processPaymentEvent({ eventId: event.id, eventType: event.type, entity,
+    payloadHash: crypto.createHash("sha256").update(rawBody).digest("hex") });
 }
 
-async function simulatePaymentOutcome({ paymentId, outcome, token }) {
+async function simulatePaymentOutcome({ paymentId, outcome, token, delivery = "immediate" }) {
   if (process.env.NODE_ENV === "production" || process.env.MOCK_PAYMENT_SIMULATION_ENABLED !== "true") {
     return { outcome: "simulation_disabled" };
   }
@@ -411,16 +431,18 @@ async function simulatePaymentOutcome({ paymentId, outcome, token }) {
   if (!mockProvider.verifySimulationToken(token, process.env.MOCK_PAYMENT_SIMULATION_TOKEN)) {
     return { outcome: "unauthorized" };
   }
-  if (!["SUCCESS", "FAILURE"].includes(outcome)) return { outcome: "invalid_outcome" };
+  if (!["SUCCESS", "FAILURE"].includes(outcome) || !["immediate","manual"].includes(delivery)) return { outcome: "invalid_outcome" };
   const result = await pool.query("SELECT * FROM payments WHERE id = $1 AND provider = 'mock'", [paymentId]);
   const payment = result.rows[0];
   if (!payment) return { outcome: "not_found" };
   if (!payment.provider_order_id) return { outcome: "order_not_ready" };
-  const notification = mockProvider.createOutcomeEvent({
-    order: { id: payment.provider_order_id, amount: payment.amount_paise, currency: payment.currency },
+  const notification = await providerStore.createOutcomeEvent({
+    orderId: payment.provider_order_id,
     outcome,
     secret: process.env.MOCK_PAYMENT_WEBHOOK_SECRET,
   });
+  if (delivery === "manual") return { outcome: "event_generated", event_id: notification.event.id,
+    raw_body: notification.rawBody.toString("utf8"), signature: notification.signature };
   const processed = await receivePaymentEvent(notification);
   return { ...processed, event_id: notification.event.id };
 }

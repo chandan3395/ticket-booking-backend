@@ -21,6 +21,16 @@ async function expireHold(seatId) {
 
     const seat = seatResult.rows[0];
 
+    // Closed simulation runs retain partial evidence until explicitly reopened.
+    // Recheck under a shared run lock so a stale candidate cannot race termination.
+    const run = await client.query(`SELECT r.status FROM simulation_runs r
+      JOIN events e ON e.simulation_run_id=r.id JOIN seats s ON s.event_id=e.id
+      WHERE s.id=$1 FOR SHARE OF r`, [seatId]);
+    if (run.rowCount && !["PREPARING", "RUNNING", "STOPPING"].includes(run.rows[0].status)) {
+      await client.query("COMMIT");
+      return { outcome: "not_expired" };
+    }
+
     if (seat.status !== "HELD" || !seat.hold_expires_at) {
       await client.query("COMMIT");
       return { outcome: "not_expired" };
@@ -83,11 +93,13 @@ async function expireExpiredHolds({ limit = 100 } = {}) {
   // This is a candidate scan only. Each candidate is rechecked under a
   // row lock by expireHold(), so stale candidates cannot release re-held seats.
   const candidates = await pool.query(
-    `SELECT id
-     FROM seats
-     WHERE status = 'HELD'
-       AND hold_expires_at <= clock_timestamp()
-     ORDER BY hold_expires_at ASC
+    `SELECT s.id
+     FROM seats s JOIN events e ON e.id=s.event_id
+     LEFT JOIN simulation_runs r ON r.id=e.simulation_run_id
+     WHERE s.status = 'HELD'
+       AND s.hold_expires_at <= clock_timestamp()
+       AND (r.id IS NULL OR r.status IN ('PREPARING','RUNNING','STOPPING'))
+     ORDER BY s.hold_expires_at ASC
      LIMIT $1`,
     [limit]
   );

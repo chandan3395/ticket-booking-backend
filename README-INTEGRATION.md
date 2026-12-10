@@ -1,3 +1,7 @@
+> Historical patch notes only. Use README.md and docs/SIMULATION_PLATFORM_BLUEPRINT.md
+> for current setup. Never rename or edit an applied migration. Confirmation on HTTP
+> routes is exclusively driven by verified payment events.
+
 # Hold expiration and booking lifecycle patch
 
 This bundle is designed for the current CommonJS Express + `pg` project.

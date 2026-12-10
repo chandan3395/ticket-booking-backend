@@ -54,7 +54,7 @@ The `replace_me` entries in the templates must be replaced before use.
 - `GET /bookings/:bookingId`: retrieve a booking.
 - `POST /bookings/:bookingId/cancel`: cancel a pending booking and release its seat.
 - `POST /payments/bookings/:bookingId/payments`: create a pending mock order using the
-  database price. Requires `Idempotency-Key` (8–255 letters/numbers/`.`/`_`/`:`/`-`).
+  database price. Requires `Idempotency-Key` (8â€“255 letters/numbers/`.`/`_`/`:`/`-`).
   Returns `payment` and `checkout: { provider, order_id, amount, currency }`.
   The legacy response name `checkout` is retained for compatibility; no checkout UI is required.
   Returns 201 for a new order, 200 for an existing attempt, or 202 while it is initiating.
@@ -137,32 +137,296 @@ Event deduplication and state transitions commit in the same transaction.
 `index.js` starts the expiration worker; importing `server.js` in tests does not start it.
 `npm run payments:refund-queue` lists payments requiring review. It issues no refund.
 
-## Migration and compatibility
+## Simulation foundation
 
-Apply `1792000000000_default-mock-payment-provider.js` before using the updated backend.
-It changes only `payments.provider`'s default to `mock`; new application inserts also set
-that value explicitly. No tables, records, references, constraints, or indexes are removed.
-Historical migrations remain unchanged. Historical provider labels and payment IDs remain
-intact and readable, but legacy orders cannot receive mock events or simulated outcomes.
-Existing unresolved legacy attempts may block a new attempt under the unchanged unique index;
-review those records explicitly rather than relabeling them as mock orders.
-The previous provider-specific webhook URL and checkout key fields are removed.
-Rolling this migration down restores the historical default without relabeling mock records.
-Historical migration/rollback literals are the only remaining references to the old provider.
+Use a separate **`ticket_booking_simulation`** database on the existing PostgreSQL server.
+Copy `.env.simulation.example` to `.env.simulation` and set private database credentials and
+three separate generated tokens/secrets. Prefer a role restricted to that database. Do not
+set `DATABASE_URL` to your development database in the simulation environment.
 
-## Limitations and next work
+```powershell
+npm run migrate:simulation
+npm run start:simulation
+```
 
-- No user authentication or booking ownership checks exist yet. Run in a controlled local
-  environment. The simulation token protects the test trigger, not the other existing APIs.
-- No frontend, simulation engine, broker, delayed delivery, automatic retry, probability
-  controls, provider timeout, or refund execution is implemented.
-- A process crash between payment insertion and order persistence can leave an `INITIATING`
-  attempt. Reconciliation of stale attempts remains future work.
-- Existing consistency defect: if an attempt fails, a new active attempt starts, and a
-  capture then arrives for the failed attempt, the active-attempt unique index rejects
-  that transition. The event transaction rolls back and delivery returns 500. Correcting
-  this requires an explicit policy for competing attempts and capture/refund accounting;
-  weakening the unique index is not a solution. Advanced out-of-order handling is deferred.
+The server binds to loopback, port 3001 in the example. Startup checks configured and actual
+database identity, rejects production, and acquires a database session lock allowing one
+simulation instance. The test-profile exception is available only in NODE_ENV=test.
 
-Recommended next task: design and test payment reconciliation and competing-attempt handling
-before adding configurable delays, duplicate delivery scheduling, or ambiguous outcomes.
+All controls require `x-simulation-control-token: <SIMULATION_CONTROL_TOKEN>`. Controls are
+not mounted in the ordinary app. The HTTP engine is available; no browser/session frontend exists.
+
+```powershell
+$base = "http://127.0.0.1:3001"
+$control = @{ "x-simulation-control-token" = "<your-private-control-token>" }
+$scenario = Invoke-RestMethod -Method Post -Uri "$base/simulation/scenarios" -Headers $control -ContentType "application/json" -Body '{"name":"Foundation demo","config":{"schemaVersion":1,"fixture":{"capacity":1,"pricePaise":10000},"payment":{"outcome":"SUCCESS"}}}'
+$run = Invoke-RestMethod -Method Post -Uri "$base/simulation/runs" -Headers $control -ContentType "application/json" -Body (@{ scenario_id = $scenario.scenario.id } | ConvertTo-Json)
+$runId = $run.run.id
+Invoke-RestMethod -Method Post -Uri "$base/simulation/runs/$runId/prepare" -Headers $control
+$scoped = @{ "x-simulation-run-id" = $runId; "x-simulation-run-token" = $run.run_token }
+$event = Invoke-RestMethod -Method Post -Uri "$base/events" -Headers $scoped -ContentType "application/json" -Body '{"name":"Demo","venue":"Local","starts_at":"2027-01-01T00:00:00Z","capacity":1,"price_paise":10000}'
+Invoke-RestMethod -Uri "$base/events/$($event.event.id)/seats" -Headers $scoped
+```
+
+Keep the run token private; only its hash is stored. Apply `$scoped` headers to ordinary
+event/hold/booking/payment requests. Fixture capacity/price must match the snapshot. Use
+discovered seat IDs with existing hold/payment APIs. Payment creation also requires
+`Idempotency-Key`; outcome simulation also requires `x-mock-simulation-token`.
+The manual flow above does not launch users. Starting the engine executes `payment.outcome`.
+
+| Control endpoint | Behavior |
+| --- | --- |
+| `GET /simulation/capabilities` | Reports engine available, schemaVersion 2, frontend unavailable |
+| `POST /simulation/scenarios` | Creates immutable UUID scenario; validates supported config |
+| `GET /simulation/scenarios/:id` | Reads saved scenario |
+| `POST /simulation/runs` | `{scenario_id}` creates UUID run, snapshot and private capability |
+| `GET /simulation/runs/:id` | Reads lifecycle/timestamps/snapshot without token hash |
+| `POST /simulation/runs/:id/prepare` | Admits manual HTTP work; does not launch users |
+| `POST /simulation/runs/:id/start` | Starts HTTP execution, returns 202; also requires `x-simulation-run-token` |
+| `GET /simulation/runs/:id/users` | Persistent user traces and journey results |
+| `GET /simulation/runs/:id/requests` | Redacted HTTP request/response traces |
+| `GET /simulation/runs/:id/events` | Committed domain transitions and observed engine events |
+| `POST /simulation/runs/:id/stop` | Closes new work; 202 STOPPING while holds/payments/events remain unresolved, otherwise STOPPED |
+| `POST /simulation/runs/:id/recovery` | Explicitly reopens INTERRUPTED into STOPPING for recovery only |
+| `POST /simulation/runs/:id/payments/:paymentId/recover` | Reconciles one owned payment using durable evidence |
+
+Only one run may be active. Stop does not cancel bookings, assume payment failure or refund.
+Cancel holds through the normal endpoint or let expiration handle them. Deliver/recover
+known events, then repeat stop. Unknown acceptance remains unresolved; STOPPING is intentional.
+Restart marks unfinished active runs INTERRUPTED. Explicit recovery admits draining operations,
+not new holds/payments. STOPPED is a lifecycle state, **not** a verification verdict.
+
+Triggers enforce immutable run ownership/snapshots and close terminal mutations. Domain
+writes share-lock the run row; stop takes an exclusive lock before checking pending work.
+HTTP access also enforces run membership. Database/profile separation is the primary boundary.
+
+## Run the HTTP simulation engine
+
+Create a scenario and run using the same foundation endpoints. This example competes for
+one seat with eight users. Start does fixture preparation itself; `/prepare` is optional.
+
+```powershell
+$config = @{
+  schemaVersion = 2
+  fixture = @{ capacity = 1; pricePaise = 10000 }
+  payment = @{ enabled = $true; outcome = "SUCCESS" }
+  users = @{ count = 8; requestsPerUser = 1 }
+  seatSelection = "same"
+  arrivals = @{ mode = "simultaneous"; batchSize = 4; batchDelayMs = 100; intervalMs = 100; windowMs = 1000 }
+  execution = @{ maxConcurrentRequests = 4; perUserRequestDelayMs = 0; requestTimeoutMs = 3000; maxDurationMs = 60000; drainTimeoutMs = 2000 }
+  retry = @{ onConflict = $false; maxRetries = 0; intervalMs = 100 }
+  releasePendingHolds = $false
+  seed = "demo-1"
+}
+$scenario = Invoke-RestMethod -Method Post -Uri "$base/simulation/scenarios" -Headers $control -ContentType "application/json" -Body (@{name="Seat competition"; config=$config} | ConvertTo-Json -Depth 8)
+$run = Invoke-RestMethod -Method Post -Uri "$base/simulation/runs" -Headers $control -ContentType "application/json" -Body (@{scenario_id=$scenario.scenario.id} | ConvertTo-Json)
+$runId = $run.run.id
+$startHeaders = $control.Clone()
+$startHeaders["x-simulation-run-token"] = $run.run_token
+Invoke-RestMethod -Method Post -Uri "$base/simulation/runs/$runId/start" -Headers $startHeaders
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId" -Headers $control
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId/users?limit=100" -Headers $control
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId/requests?limit=100" -Headers $control
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId/events?limit=100" -Headers $control
+# Optional while running:
+# Invoke-RestMethod -Method Post -Uri "$base/simulation/runs/$runId/stop" -Headers $control
+```
+
+Trace pages return `{items,nextCursor}`; pass a non-null cursor as `after` to fetch the next
+page (limit 1–500). These are inspection pages, not a lossless live event stream.
+
+`requestsPerUser` counts **booking journeys**, each comprising several HTTP calls, not raw
+HTTP requests. Users execute journeys sequentially. Configuration supports:
+
+- Seats: `same` selects the first seat; `sequential` makes each user walk seats in order;
+  `distributed` offsets each user's starting seat and strides by user count;
+  `random` selects deterministically from the seed, user, journey and retry.
+- Arrivals: `simultaneous`, `batch` (batch size/delay), `staggered` (interval), or
+  `randomized` (seeded offsets within the window). These are earliest eligible start times;
+  occupied worker slots may delay actual starts. A seed does not make database races deterministic.
+- Up to 1,000 users, 100 journeys/user, 100 concurrent client requests, 10 conflict retries,
+  and 10,000 estimated/runtime HTTP calls per run. Unsupported keys and oversized configs return 422.
+- Request timeout 10–30,000 ms; execution duration 50–600,000 ms; drain 0–120,000 ms.
+  Defaults and other bounds are defined in `simulation/scenarioSchema.js` and the blueprint.
+- `payment.enabled=false` exercises holds without payments. Outcomes remain only SUCCESS/FAILURE.
+  `releasePendingHolds=true` explicitly cancels remaining pending bookings through HTTP during
+  normal journeys, useful for failed/no-payment scenarios. It never silently cancels during stop.
+
+Each fixed worker sends actual loopback HTTP to this application, using the run capability.
+The caller cannot supply an arbitrary target URL. The flow is hold, booking read, optional
+payment initiation, mock event generation, signed webhook HTTP delivery, and final reads.
+`POST /payments/:paymentId/simulate` accepts additive `delivery:"manual"`, returning
+`{outcome:"event_generated",event_id,raw_body,signature}` without applying the event.
+The engine POSTs those exact bytes to `/payments/webhooks/mock` with `x-mock-signature`.
+Default `delivery:"immediate"` preserves the existing endpoint behavior and authentication.
+Signed bytes, credentials, authorization headers and user email are omitted from traces.
+
+Progress counters, user results and request timestamps persist. The existing outbox stores
+observed engine events alongside actual committed domain transitions; no lock events are invented.
+Finalization reads persisted bookings/payments/provider evidence. COMPLETED means execution
+settled, even if some users lost a conflict; it is not a full correctness-verification verdict.
+
+Stop/deadline prevents new work and aborts client requests, joins workers, then performs a bounded
+read-only drain. STOPPED means stopped and settled; INTERRUPTED preserves pending or ambiguous
+work for explicit recovery. Aborting a client cannot undo a committed backend operation.
+Unknown holds are never automatically retried. Retry applies only to eligible observed hold 409s.
+Restart preserves partial traces, marks unfinished work INTERRUPTED and does not replay users.
+Reopen using `/recovery`, reconcile through ordinary cancellation/payment recovery, then `/stop`.
+Closed-run holds are retained; the expiration worker skips them until recovery reopens the run.
+
+Existing schemaVersion 1 scenarios remain valid: execution resolves them to version 2 defaults
+without changing their immutable snapshot. The resolved configuration persists on the run.
+
+## Durable provider and explicit recovery
+
+Orders persist in `mock_provider_orders` under unique `payment:<local-id>` keys. Generated
+events and exact signed bytes persist in `mock_provider_events`. Repeating an order/outcome
+replays the same event and returns `duplicate_event`. FAILURE followed by later SUCCESS is
+representable for late-capture testing; failure after capture cannot downgrade the payment.
+
+If order creation/persistence throws, acceptance may already have committed. Payment remains
+INITIATING and the API returns 202. Recovery is explicit, not an automatic age-based heuristic:
+
+```powershell
+# Ordinary local payment with no simulation run:
+npm run payments:recover -- 123
+# Simulation payment:
+$env:APP_PROFILE = "simulation"
+npm run payments:recover -- 123 "<run-uuid>"
+Remove-Item Env:APP_PROFILE
+```
+
+Recovery attaches a matching durable order and replays stored signed events through normal
+verification/transactions. Missing evidence returns `acceptance_unknown`; a known order with
+no event returns `awaiting_provider_event`. Neither means failure or confirmation. Invalid
+signatures/mismatched evidence remain unapplied. Recovery attempts are logged. No outcome is
+generated, gateway contacted, or refund performed by recovery.
+
+If A fails, B becomes selected, then A captures, A becomes REFUND_REQUIRED while B and its
+booking stay unchanged. B may subsequently confirm a valid hold. `payment_captures` records
+capture/refund obligations without duplicate liability. A selected-attempt guard and separate
+active/success indexes enforce this behavior.
+
+## Migrations and compatibility
+
+Apply new migrations before starting the updated app. Historical files remain unchanged.
+
+- `1792100000000_simulation-foundation`: scenarios/runs, fixture scope, DB guards and
+  transactional status evidence in `domain_event_outbox`.
+- `1792200000000_durable-mock-provider`: provider orders/events, webhook payload hashes,
+  recovery log; backfills existing local mock orders without relabeling legacy rows.
+- `1792300000000_competing-payment-captures`: selected-attempt guards, capture/refund ledger,
+  separate pending/success indexes and confirmed-seat uniqueness. Conflicting historical
+  data aborts migration instead of being silently repaired.
+- `1792400000000_interrupted-run-recovery`: explicit INTERRUPTED -> STOPPING transition.
+- `1792500000000_http-simulation-engine`: execution metadata on existing runs, persistent users
+  and request attempts, engine observations in the existing outbox, lifecycle guard extension.
+  Its downgrade refuses to destroy execution evidence.
+
+The old broad payment index is replaced by constraints distinguishing one active attempt/
+fulfillment from multiple possible refund obligations. Price, currency, idempotency and
+provider-reference constraints remain. Payment downgrade fails if new data cannot fit the
+old index. Foundation/provider downgrades refuse live run/event evidence deletion. The
+recovery-transition downgrade leaves its safe additive capability until foundation removal.
+
+Existing endpoints/fields remain. Errors add `code`, `request_id` and `x-request-id`.
+Malformed JSON/missing bodies and out-of-range payment/booking IDs return JSON 400.
+Event validation matches PostgreSQL bounds. Reusing an event ID with different signed bytes
+returns 409. Failure after capture retains the legacy outcome with `ignored` and `payment_status`.
+Intentional payment response changes: repeat simulation -> `duplicate_event`; ambiguous
+order creation -> 202 INITIATING instead of falsely marking FAILED.
+
+## Remaining work
+
+No frontend, SSE publisher, automatic recovery/refund,
+probability/delay controls or browser authentication is present. Outbox rows record committed
+transitions, but their numeric IDs are **not** safe SSE cursors. Hold/event idempotency and full
+service extraction remain future work; existing hold changes are preserved. Legacy internal
+confirmation helpers remain for service tests and are not exposed by HTTP. Restricted database
+roles are recommended but not automatically provisioned. Controls use local tokens, not accounts.
+
+See [the blueprint](docs/SIMULATION_PLATFORM_BLUEPRINT.md) for completed work and remaining phases.
+
+## Engine verification
+
+`npm test` uses real PostgreSQL and loopback HTTP integration tests. Engine-delivery result:
+**8 suites passed, 106 tests passed, 0 snapshots; 11.154 s**. Run engine coverage alone with
+`npm test -- --runTestsByPath tests/engine.test.js`. Coverage includes seat competition,
+arrival/seat strategies, actual concurrency bounds, retries, timeouts after commits, stop,
+process termination/recovery, isolation, payments and durable redacted traces. A separate
+dedicated simulation-database smoke run completed four users, 32 HTTP calls and four confirmed
+bookings at peak concurrency two. This is not a throughput benchmark or invariant report.
+
+## Durable correctness verification
+
+Apply `npm run migrate:simulation` (and `npm run migrate:test` for tests). Migration
+`1792600000000_verification-reports.js` adds immutable verification reports associated with
+existing runs. No historical migrations or booking/payment behavior changed in this delivery.
+
+Verification is explicit and available for COMPLETED, INTERRUPTED, STOPPED and FAILED runs.
+It reads a PostgreSQL **REPEATABLE READ, READ ONLY** transaction, then inserts a separate report.
+It does not change application data, engine traces, run status or prior reports. Recovery after
+verification cannot rewrite that report's saved snapshot. Repeat verification creates a new UUID.
+
+Using the `$base`, `$control` and `$runId` from the engine example:
+
+```powershell
+$verification = Invoke-RestMethod -Method Post -Uri "$base/simulation/runs/$runId/verifications" -Headers $control
+$verificationId = $verification.report.id
+# Historical attempts and summaries (default limit 100; maximum 500):
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId/verifications?limit=100&offset=0" -Headers $control
+# Complete durable result, checks and redacted database evidence:
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId/verifications/$verificationId" -Headers $control
+# Failed checks; optionally add &check_id=payment.amount:
+Invoke-RestMethod -Uri "$base/simulation/runs/$runId/verifications/$verificationId/checks?status=FAIL" -Headers $control
+```
+
+All endpoints require the existing simulation control token and remain disabled in production.
+POST returns 201 `{report}`; an active run returns 409. GET report returns `{report}`, lists and
+checks return `{items}`. Unknown runs/reports or reports from another run return 404. Checks
+accept `status=PASS|FAIL|WARNING` and/or `check_id`. Existing `/users`, `/requests` and `/events`
+endpoints provide current traces; report `evidence` preserves the corresponding historical
+snapshot, including associated bookings/payments, captures, provider event identifiers and
+committed backend history. Secrets, signed raw bodies, idempotency keys and emails are excluded.
+
+Checks cover seat occupancy/holds, closed-booking reservations, permitted recorded booking
+transitions, payment pricing, successful selected/fulfilled attempts, capture/refund obligations,
+duplicate fulfillment transitions, webhook hashes/correlation, user outcomes, interrupted
+success claims, request references/timestamps and run isolation. Each check has a stable ID,
+name, PASS/FAIL/WARNING status, explanation, relevant IDs, evidence and verification timestamp.
+Reports retain the verifier version and database snapshot timestamp.
+
+The summary distinguishes three measurements:
+
+- **Execution:** the persisted run status; execution success means COMPLETED, not every user won.
+- **Business:** actual confirmed bookings/payments and per-user journey outcomes. Conflicts and
+  intended payment failures can occur in a correctly executed and consistent simulation.
+- **Correctness:** FAIL for a detected contradiction, WARNING for unresolved/incomplete evidence,
+  PASS when the implemented checks find neither. Overall outcome is INCORRECT, INCONCLUSIVE,
+  VERIFIED, or VERIFIED_PARTIAL_EXECUTION. It never changes the run lifecycle status.
+
+Counts come from persisted users, requests, bookings and payments, **not engine counters or HTTP
+success totals**. `failed_bookings` means non-confirmed bookings with a FAILED payment: the
+booking schema has no FAILED state, so this may overlap expired/cancelled counts. Pending or
+unresolved payments include INITIATING, PENDING and REFUND_REQUIRED. Interrupted users include
+stopped/not-started users. HTTP totals count dispatched attempts; transport failures and missing
+responses are retained separately. Retry count counts dispatched retry attempts, not the sum of
+retry ordinal values. Response min/max/mean/p50/p95/p99 use complete non-ambiguous client
+wall-clock samples; missing, negative and transport-ambiguous durations are excluded.
+
+Evidence limits: the outbox does not record an event ID on every domain transition, so checks
+can detect duplicate fulfillment effects and correlate provider/webhook/capture records, but
+cannot reconstruct every delivery's causality. Missing booking history, overdue holds awaiting
+expiration, pending work and refund obligations produce warnings. Historical held/failed outcomes
+that later changed through supported transitions are distinguished from false success claims.
+Pricing is checked against the persisted event price because bookings have no price snapshot.
+Reports are explicit snapshots, not continuous monitoring or automatic repair; failed database
+reads do not create a fabricated report. Privileged database administrators can bypass constraints;
+this is consistency verification, not a tamper-proof audit system.
+
+Latest full verification: `npm test` — **9 suites passed, 127 tests passed, 0 snapshots,
+12.354 seconds**. The 21 new PostgreSQL/HTTP tests include valid and inconsistent runs,
+constraint-enforced double-booking prevention, payment mismatches/missing confirmation,
+incorrect user summaries, interruption, isolation, late/superseded captures, duplicate delivery,
+immutable historical attempts and unchanged application/trace records. The report migration
+was applied to test and simulation databases; ordinary development data was not used.

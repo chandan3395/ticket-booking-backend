@@ -103,6 +103,14 @@ describe("Mock payment lifecycle", () => {
   }
 
   async function cleanup() {
+    if (bookingId) {
+      const orders = await pool.query("SELECT id FROM mock_provider_orders WHERE request_key IN (SELECT 'payment:' || id FROM payments WHERE booking_id=$1)", [bookingId]);
+      for (const order of orders.rows) {
+        await pool.query("DELETE FROM payment_webhook_events WHERE provider_event_id IN (SELECT id FROM mock_provider_events WHERE order_id=$1)", [order.id]);
+        await pool.query("DELETE FROM mock_provider_events WHERE order_id=$1", [order.id]);
+        await pool.query("DELETE FROM mock_provider_orders WHERE id=$1", [order.id]);
+      }
+    }
     for (const eventId of webhookEventIds) {
       await pool.query("DELETE FROM payment_webhook_events WHERE provider_event_id = $1", [eventId]);
     }
@@ -332,7 +340,7 @@ describe("Mock payment lifecycle", () => {
   test("different notifications cannot downgrade or reconfirm a success", async () => {
     await createPayment();
     expect((await simulate("SUCCESS")).body.outcome).toBe("confirmed");
-    expect((await simulate("SUCCESS")).body.outcome).toBe("already_processed");
+    expect((await simulate("SUCCESS")).body.outcome).toBe("duplicate_event");
     await simulate("FAILURE");
     await expectStates("SUCCEEDED", "CONFIRMED", "BOOKED");
   });
@@ -397,7 +405,7 @@ describe("Mock payment lifecycle", () => {
     expect(saved.rows[0].status).toBe("PENDING");
   });
 
-  test("competing-attempt defect rolls back the entire capture transaction", async () => {
+  test("competing capture is accounted for without changing the selected retry", async () => {
     await createPayment("competing-first-key");
     await simulate("FAILURE");
     const originalId = paymentId;
@@ -408,11 +416,138 @@ describe("Mock payment lifecycle", () => {
     try {
       response = await signedBody(capturedEvent(originalOrder, "competing-capture"), "competing-event");
     } finally { errorLog.mockRestore(); }
-    expect(response.status).toBe(500);
+    expect(response.status).toBe(200);
+    expect(response.body.outcome).toBe("refund_required");
     await expectStates("PENDING", "PENDING", "HELD");
     const old = await pool.query("SELECT status FROM payments WHERE id = $1", [originalId]);
-    expect(old.rows[0].status).toBe("FAILED");
+    expect(old.rows[0].status).toBe("REFUND_REQUIRED");
     const event = await pool.query("SELECT * FROM payment_webhook_events WHERE provider_event_id = 'competing-event'");
-    expect(event.rowCount).toBe(0);
+    expect(event.rowCount).toBe(1);
+    expect((await simulate("SUCCESS")).body.outcome).toBe("confirmed");
+    await expectStates("SUCCEEDED", "CONFIRMED", "BOOKED");
+    const captures = await pool.query("SELECT disposition FROM payment_captures WHERE payment_id IN ($1,$2) ORDER BY payment_id", [originalId,paymentId]);
+    expect(captures.rows.map(r=>r.disposition)).toEqual(["REFUND_REQUIRED","APPLIED"]);
+  });
+
+  test("provider request keys replay persisted orders and reject changed amounts", async () => {
+    await createPayment();
+    const store = require("../services/mockProviderStore");
+    const replay = await store.createOrder({requestKey:`payment:${paymentId}`,amountPaise:10000});
+    expect(replay.id).toBe(orderId);
+    await expect(store.createOrder({requestKey:`payment:${paymentId}`,amountPaise:20000})).rejects.toThrow("conflicts");
+    const saved = await pool.query("SELECT * FROM mock_provider_orders WHERE id=$1",[orderId]);
+    expect(saved.rows[0].amount).toBe(10000);
+  });
+
+  test("provider orders and signed bytes survive a separate process", async () => {
+    await createPayment();
+    const store = require("../services/mockProviderStore");
+    const notification = await store.createOutcomeEvent({orderId,outcome:"SUCCESS",secret:process.env.MOCK_PAYMENT_WEBHOOK_SECRET});
+    const {execFile} = require("node:child_process");
+    const output = await new Promise((resolve,reject) => execFile(process.execPath,["-e",`
+      const store=require('./services/mockProviderStore');
+      (async()=>{const order=await store.getOrder(process.env.TEST_PROVIDER_KEY);
+      const events=await store.getEvents(order.id);
+      console.log(JSON.stringify({id:order.id,bytes:events[0].rawBody.toString('base64'),signature:events[0].signature}));
+      await require('./db').end()})().catch(e=>{console.error(e.message);process.exit(1)});
+    `],{env:{...process.env,TEST_PROVIDER_KEY:`payment:${paymentId}`}},(error,stdout)=>error?reject(error):resolve(stdout)));
+    expect(JSON.parse(output)).toEqual({id:orderId,bytes:notification.rawBody.toString('base64'),signature:notification.signature});
+  });
+
+  test("recovery links acceptance after response loss and processes only stored evidence", async () => {
+    const store=require("../services/mockProviderStore");
+    const create=store.createOrder;
+    const spy=jest.spyOn(store,"createOrder").mockImplementation(async args=>{await create(args);throw new Error("response lost");});
+    let response;
+    try { response=await createPayment(); } finally {spy.mockRestore();}
+    expect(response.status).toBe(202);
+    await expectStates("INITIATING","PENDING","HELD");
+    const order=await store.getOrder(`payment:${paymentId}`);
+    await store.createOutcomeEvent({orderId:order.id,outcome:"SUCCESS",secret:process.env.MOCK_PAYMENT_WEBHOOK_SECRET});
+    const {recoverPayment}=require("../services/paymentRecoveryService");
+    expect((await recoverPayment(paymentId)).outcome).toBe("confirmed");
+    await expectStates("SUCCEEDED","CONFIRMED","BOOKED");
+    expect((await recoverPayment(paymentId)).outcome).toBe("already_terminal");
+  });
+
+  test("recovery leaves unknown acceptance and pending-without-event unresolved", async () => {
+    const store=require("../services/mockProviderStore");
+    const spy=jest.spyOn(store,"createOrder").mockRejectedValue(new Error("unavailable before acceptance"));
+    try { expect((await createPayment()).status).toBe(202); } finally {spy.mockRestore();}
+    const {recoverPayment}=require("../services/paymentRecoveryService");
+    expect((await recoverPayment(paymentId)).outcome).toBe("acceptance_unknown");
+    await expectStates("INITIATING","PENDING","HELD");
+    await store.createOrder({requestKey:`payment:${paymentId}`,amountPaise:10000});
+    expect((await recoverPayment(paymentId)).outcome).toBe("awaiting_provider_event");
+    await expectStates("PENDING","PENDING","HELD");
+  });
+
+  test("recovery of stored capture after cancellation produces a refund obligation", async () => {
+    await createPayment();
+    const store=require("../services/mockProviderStore");
+    await store.createOutcomeEvent({orderId,outcome:"SUCCESS",secret:process.env.MOCK_PAYMENT_WEBHOOK_SECRET});
+    await request(app).post(`/bookings/${bookingId}/cancel`);
+    const {recoverPayment}=require("../services/paymentRecoveryService");
+    expect((await recoverPayment(paymentId)).outcome).toBe("refund_required");
+    await expectStates("REFUND_REQUIRED","CANCELLED","AVAILABLE");
+  });
+
+  test("a different payload cannot reuse an accepted event identity", async () => {
+    await createPayment();
+    const body=capturedEvent(orderId);
+    expect((await signedBody(body,"hash-conflict-event")).status).toBe(200);
+    body.payment.amount=123;
+    expect((await signedBody(body,"hash-conflict-event")).status).toBe(409);
+    await expectStates("SUCCEEDED","CONFIRMED","BOOKED");
+  });
+
+  test("database guards reject a second active attempt and foreign selected payment", async () => {
+    await createPayment();
+    await expect(pool.query(`INSERT INTO payments(booking_id,amount_paise,idempotency_key,status)
+      VALUES($1,10000,'constraint-key-0001','PENDING')`,[bookingId])).rejects.toMatchObject({code:"23505"});
+    await expect(pool.query("UPDATE booking_payment_guards SET selected_payment_id=2147483647 WHERE booking_id=$1",[bookingId])).rejects.toMatchObject({code:"23503"});
+    await expectStates("PENDING","PENDING","HELD");
+  });
+
+  test("provider evidence cannot be edited after persistence", async () => {
+    await createPayment();
+    await expect(pool.query("UPDATE mock_provider_orders SET amount=1 WHERE id=$1",[orderId])).rejects.toMatchObject({code:"23514"});
+  });
+
+  test("concurrent recovery applies a captured payment once", async () => {
+    await createPayment();
+    const store=require("../services/mockProviderStore");
+    await store.createOutcomeEvent({orderId,outcome:"SUCCESS",secret:process.env.MOCK_PAYMENT_WEBHOOK_SECRET});
+    const {recoverPayment}=require("../services/paymentRecoveryService");
+    const results=await Promise.all([recoverPayment(paymentId),recoverPayment(paymentId)]);
+    expect(results.some(r=>r.outcome==="confirmed")).toBe(true);
+    await expectStates("SUCCEEDED","CONFIRMED","BOOKED");
+    expect((await pool.query("SELECT * FROM payment_captures WHERE payment_id=$1",[paymentId])).rowCount).toBe(1);
+  });
+
+  test.each(["after", "concurrent"])("old capture %s selected capture is refunded without double fulfillment", async mode => {
+    await createPayment("capture-race-first");
+    await simulate("FAILURE");
+    const oldId=paymentId, oldOrder=orderId;
+    await createPayment("capture-race-second");
+    const oldCapture=()=>signedBody(capturedEvent(oldOrder,"old-race-capture"),"old-race-event");
+    if(mode==="after") {
+      expect((await simulate("SUCCESS")).body.outcome).toBe("confirmed");
+      expect((await oldCapture()).body.outcome).toBe("refund_required");
+    } else {
+      const results=await Promise.all([simulate("SUCCESS"),oldCapture()]);
+      expect(results.map(r=>r.body.outcome).sort()).toEqual(["confirmed","refund_required"]);
+    }
+    await expectStates("SUCCEEDED","CONFIRMED","BOOKED");
+    expect((await pool.query("SELECT status FROM payments WHERE id=$1",[oldId])).rows[0].status).toBe("REFUND_REQUIRED");
+    expect((await pool.query("SELECT id FROM payments WHERE booking_id=$1 AND status='SUCCEEDED'",[bookingId])).rowCount).toBe(1);
+  });
+
+  test("recovery never bypasses invalid persisted event signatures",async()=>{
+    await createPayment();
+    await require("../services/mockProviderStore").createOutcomeEvent({orderId,outcome:"SUCCESS",secret:"different-secret"});
+    const result=await require("../services/paymentRecoveryService").recoverPayment(paymentId);
+    expect(result.outcome).toBe("invalid_signature");
+    await expectStates("PENDING","PENDING","HELD");
   });
 });
