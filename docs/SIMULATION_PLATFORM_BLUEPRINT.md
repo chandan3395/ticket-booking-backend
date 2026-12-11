@@ -2,7 +2,7 @@
 
 Status: foundation, HTTP simulation engine, durable verification, replayable SSE and React dashboard implemented. Updated 11 December 2026.
 
-**Section 20 is the current implementation status and supersedes the earlier remaining-work lists.**
+**Section 21 is the current implementation status and supersedes the earlier remaining-work lists.**
 Section 16 records the earlier foundation delivery. Earlier sections preserve the target architecture
 and original inspection; target features are not completion claims.
 
@@ -1423,7 +1423,7 @@ proxy setting; `VITE_API_BASE_URL` is public. Backend secrets must never use a `
 - `GET /simulation/overview`: actual run totals, recent scenarios/runs and bounded latest-report
   findings. Missing aggregates are now database queries, not browser substitutes.
 - `GET /simulation/scenarios` and `/simulation/runs`: limit/offset collections with totals.
-- `GET /simulation/runs/:id/seats`, `/bookings`, `/payments`: bounded cursor collections containing
+- `GET /simulation/runs/:id/entities/:kind` (`seats`, `bookings`, `payments`): bounded cursor collections containing
   redacted, run-owned records. The browser does not receive emails or idempotency keys.
 - Existing users add actual request/retry counts and latest observed activity; requests accept a
   run-scoped `user_id` filter; progress adds persisted payment totals. Capabilities now report frontend.
@@ -1457,6 +1457,7 @@ durable reports establish correctness. Event delivery remains replayable at-leas
 | Chromium `npm run test:browser` in frontend | 2 passed; 11.3 seconds |
 | Frontend build | TypeScript and Vite passed |
 | Frontend lint | Passed |
+| Development proxy smoke check | Page, authenticated session and database overview passed through port 5173 |
 
 Eight new PostgreSQL-backed dashboard tests cover cookie auth/redaction, Origin/CSRF rejection,
 rate limiting, actual aggregates, server-held capabilities and engine execution, cross-session
@@ -1485,3 +1486,109 @@ remain future work. Request traces are paginated; the live event window is bound
 findings are a recent subset, not an exhaustive audit. Historical evidence limits from section 18
 still apply. Future payment behavior should first be implemented and verified in provider/engine
 contracts before enabling corresponding builder controls.
+
+## 21. Advanced payment experiments (11 December 2026)
+
+Payment experiments now execute through the existing modular monolith, HTTP engine, provider store,
+verified webhook service and PostgreSQL recording. They supersede the unsupported-payment list in
+section 20. No external provider, broker, parallel run manager or frontend-only outcome was added.
+
+### 21.1 Configuration and execution
+
+Schema v2 adds optional `payment.experiments`; v1 and existing v2 configuration remain compatible.
+The full field/default/bounds table is in `docs/FRONTEND_API_CONTRACTS.md`. Unknown fields are rejected.
+`simulation/paymentExperiments.js` validates controls and executes user payment journeys;
+`simulation/providerFaults.js` applies bounded provider/receiver faults from persisted run configuration.
+
+- Success probability uses the existing seeded SHA-256 input generator, keyed by user ordinal and
+  journey. Failure probability is its complement; the UI can edit either. Null preserves fixed outcome.
+- Provider delay precedes durable order acceptance. Timeout waits the configured period then returns
+  an ambiguous order-creation result without acceptance. Accepted-response-lost commits the provider
+  order but leaves the local payment INITIATING. Optional explicit recovery consults durable provider
+  evidence through the existing HTTP recovery API; it never infers acceptance from elapsed time.
+- Outcome and webhook delays are additive waits before delivering a durably generated event. An
+  event scheduled for later delivery is distinguishable from an observed payment transition.
+- Duplicate deliveries reuse exact durable bytes and event ID. Paired outcomes are generated failure
+  then capture; the transport can deliver them in either order. Late stale failure cannot undo capture.
+- Temporary delivery failures produce real 503 responses before processing. Retries apply only to
+  HTTP 5xx or transport failures, with bounded attempts/intervals. Invalid HMAC produces actual 400
+  rejection and is not retried. The first acknowledgement can be delayed after verified processing,
+  demonstrating a committed event followed by a client timeout and idempotent retry.
+- Simulation hold lifetime is applied by the normal hold INSERT, from validated run configuration.
+  Normal application holds remain five minutes. Cancellation uses the existing HTTP API. Expiry waits
+  for the actual database deadline; capture then invokes normal expiry/refund handling. Multiple
+  same-seat journeys exercise a new hold request after expiry; no direct reservation rewrite occurs.
+- Competing attempts fail the first payment through a signed event, create a second idempotency key,
+  then capture the superseded and selected attempts. Actual reads establish the first refund obligation;
+  only the selected payment can confirm the booking. This uses the existing payment guard logic.
+
+There is no schema migration: existing immutable scenario/run JSON, durable orders/events, HTTP
+attempts, recovery records and committed outbox provide storage. No historical migration changed.
+
+### 21.2 Boundaries, recording and recovery
+
+Provider hooks require a run in the test/simulation database profile and refuse production. Webhook
+fault headers require the existing run capability, active run and provider order ownership. Normal
+HMAC verification still controls business processing; the invalid-signature experiment changes the
+sent signature, never the verifier. Browser requests continue using operator sessions and never
+receive provider secrets or raw signed event bytes.
+
+Delays are limited to 10 seconds per configured control, retries/duplicates to five, hold lifetime to
+100–300000 ms, and total scheduling duration to the existing 600000-ms cap. Request-budget validation
+includes additional deliveries and retries. Fixed workers retain the existing bounded HTTP concurrency.
+Database connections are released before provider waits/lost-response recording; no sleep holds a
+transaction open. Active HTTP handlers may finish their bounded delay after client abort, while run
+mutation guards continue to protect closed runs.
+
+Every scheduled outcome, injected provider/receiver fault, delivery attempt/result, retry, observed
+late/superseded capture and explicit recovery outcome is persisted through the existing outbox or
+request ledger. SSE replays these existing records; it does not infer lock events or duplicate metrics.
+Stop aborts client scheduling/waits and preserves provider evidence and partial results. Restart does
+not resume timers automatically: existing lifecycle recovery marks incomplete runs interrupted.
+Operator recovery remains explicit, and no refunds are issued automatically.
+
+Transport uncertainty remains visible even after a later authoritative read observes confirmation.
+Such a journey is UNKNOWN and its run remains INTERRUPTED, while business metrics correctly count
+the confirmed booking. No timeout is silently reclassified as payment failure or execution success.
+
+### 21.3 Dashboard and verification
+
+Scenario Builder adds an advanced section for supported controls, disabled when payments are off,
+inline numeric validation, complementary probability inputs and a bounded request-budget preview.
+Live Execution's persisted timeline adds an Experiments filter for schedules, faults, retries,
+captures and recovery. Results adds archived experiment counts separately from correctness and
+business outcomes. Existing empty/error states, auth, SSE deduplication and report history remain.
+
+Verifier version 2 retains all seat/booking/payment/trace rules, adds scheduled-event/order/payment
+correlation against durable provider evidence, and reports accepted ledger evidence accompanying
+rejected-signature experiments as an investigation warning (legitimate later recovery is possible).
+Reports count actual retry/failure observations, duplicate acknowledgements and recovery events.
+Existing reports are immutable and retain their original verifier version/evidence.
+
+### 21.4 Verification scope and remaining limitations
+
+New PostgreSQL/HTTP tests cover deterministic same-seed inputs and different-seed outcomes,
+provider/outcome/delivery delays, both paired event orders, duplicates, invalid signatures, transient
+failure/retry exhaustion, committed acknowledgement timeout, provider acceptance uncertainty,
+evidence-based recovery, natural hold expiry and subsequent journeys, cancellation, competing
+captures, isolation/capability rejection, bounds, stop during delayed delivery and 20 concurrent
+lost-response recoveries. All runs are checked against persisted verification evidence.
+
+Frontend tests cover configuration/probabilities/bounds, experiment event filtering and report
+metrics. A third real Chromium/PostgreSQL flow configures delayed duplicate delivery and temporary
+failure, observes retry events and verifies the resulting booking/report. Existing browser flows
+remain in the suite. See README for exact final command results.
+
+Limits: seeds reproduce input choices, not concurrent race winners or exact timing. Outcome waits
+delay delivery of an already durable event; they are not an autonomous provider job queue. There is
+no durable automatic timer/retry resumption across crashes, probabilistic network-fault selection,
+arbitrary event scripting, automatic refunds, process termination or database corruption injection.
+Hold-expiry retry uses configured sequential journeys rather than a new general-purpose retry policy.
+Existing-event reuse, seat-subset constraints, run comparison and public deployment auth remain
+outside this assignment. Some legitimate unresolved/refund experiments intentionally yield WARNING
+or INCONCLUSIVE reports; that does not imply a broken invariant.
+
+Final executed results: backend **167/167 tests in 12 suites (21.897s)**; frontend **29/29 tests
+in 5 files (2.68s)**; Chromium/PostgreSQL **3/3 flows (15.4s)**. TypeScript/Vite build, frontend lint
+and `git diff --check` passed. No simulation/development schema migration or private configuration
+change was required by this delivery. Browser flows and integration tests use the isolated test DB.

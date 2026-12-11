@@ -4,7 +4,10 @@ const provider = require("./mockPaymentProvider");
 async function createOrder({ requestKey, amountPaise, currency = "INR", runId = null }) {
   if (typeof requestKey !== "string" || !requestKey || requestKey.length > 255) throw new Error("Invalid provider request key");
   const generated = provider.createOrder({ amountPaise, currency });
+  const faults=require('../simulation/providerFaults');
+  const experiment=await faults.beforeOrder(runId);
   const client = await pool.connect();
+  let acceptedOrder;
   try {
     await client.query("BEGIN");
     if (runId) {
@@ -19,9 +22,12 @@ async function createOrder({ requestKey, amountPaise, currency = "INR", runId = 
       throw new Error("Provider request key conflicts with immutable order data");
     }
     await client.query("COMMIT");
-    return order;
+    acceptedOrder=order;
   } catch (error) { await client.query("ROLLBACK"); throw error; }
   finally { client.release(); }
+  // Release the transaction connection before recording the simulated lost response.
+  await faults.accepted(runId,acceptedOrder,experiment);
+  return acceptedOrder;
 }
 
 async function getOrder(requestKey) {

@@ -30,6 +30,13 @@ function summarize(s,checks) {
     successful_payments:count(s.payments,p=>p.status==='SUCCEEDED'),failed_payments:count(s.payments,p=>p.status==='FAILED'),
     pending_or_unresolved_payments:count(s.payments,p=>['INITIATING','PENDING','REFUND_REQUIRED'].includes(p.status)),
     refund_required_payments:count(s.payments,p=>p.status==='REFUND_REQUIRED'),
+    experiments:{scheduled_outcomes:count(s.history,e=>e.event_type==='PAYMENT_OUTCOME_SCHEDULED'),
+      delivery_failures:count(s.history,e=>e.event_type==='WEBHOOK_DELIVERY_FAILED'),
+      delivery_retries:count(s.history,e=>e.event_type==='WEBHOOK_RETRY_SCHEDULED'),
+      duplicate_acknowledgements:count(s.requests,r=>r.response_summary?.outcome==='duplicate_event'),
+      provider_timeouts:count(s.history,e=>e.event_type==='PROVIDER_TIMEOUT_INJECTED'),
+      lost_provider_responses:count(s.history,e=>e.event_type==='PROVIDER_RESPONSE_LOST'),
+      recovery_observations:count(s.history,e=>e.event_type==='PAYMENT_RECOVERY_OBSERVED')},
     response_time_ms:{samples:durations.length,min:durations[0]??null,max:durations.at(-1)??null,
       mean:durations.length?durations.reduce((a,b)=>a+b,0)/durations.length:null,p50:percentile(.5),p95:percentile(.95),p99:percentile(.99),
       measurement:'Client wall-clock response duration; excludes missing, negative and transport-ambiguous samples.'},
@@ -48,7 +55,7 @@ async function verify(runId) {
   const checks=evaluate(evidence),summary=summarize(evidence,checks);
   // Only this INSERT writes data. Application snapshot was read in a READ ONLY transaction.
   return (await pool.query(`INSERT INTO simulation_verifications(id,run_id,verifier_version,snapshot_at,summary,checks,evidence)
-    VALUES($1,$2,1,$3,$4,$5,$6) RETURNING id,run_id,verifier_version,snapshot_at,created_at,summary,checks`,
+    VALUES($1,$2,2,$3,$4,$5,$6) RETURNING id,run_id,verifier_version,snapshot_at,created_at,summary,checks`,
   [crypto.randomUUID(),runId,evidence.snapshot_at,summary,JSON.stringify(checks),evidence])).rows[0];
 }
 async function list(runId,{limit=100,offset=0}={}) {

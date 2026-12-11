@@ -113,7 +113,7 @@ function createEngine() {
     });
     const results=[];
     for(let journey=0;journey<state.config.users.requestsPerUser && !state.controller.signal.aborted;journey++) {
-      user.journey=journey;user.bookingId=null;user.paymentId=null;
+      user.journey=journey;user.bookingId=null;user.paymentId=null;user.transportUnknown=false;
       const result=await executeJourney(state,user,seats);
       results.push({journey,seat_id:user.seatId,booking_id:user.bookingId,payment_id:user.paymentId,...result});
       if(result.result==="UNKNOWN") break; // Never blindly replay a non-idempotent timed-out hold.
@@ -153,7 +153,15 @@ function createEngine() {
       user.paymentId=response.body?.payment?.id;
       if(!user.paymentId) return {result:"ERROR",failure_reason:"missing_payment_reference"};
       await record.emit(state.id,"PAYMENT_INITIATED",{userId:user.id,data:{payment_id:user.paymentId,status:response.body.payment.status}});
-      if(response.body.payment.status==="PENDING") {
+      if(response.body.payment.status==='INITIATING'&&state.config.payment.experiments?.recoverAmbiguous) {
+        const recovered=await state.send(user,'POST',`/simulation/runs/${state.id}/payments/${user.paymentId}/recover`);
+        await record.emit(state.id,'PAYMENT_RECOVERY_OBSERVED',{userId:user.id,data:{payment_id:user.paymentId,outcome:recovered.body?.outcome||recovered.failure}});
+        response=await state.send(user,'GET',`/payments/${user.paymentId}`);
+        if(!ok(response))return {result:'UNKNOWN',failure_reason:reason(response)};
+      }
+      if(response.body.payment.status==='PENDING'&&state.config.payment.experiments) {
+        await require('./paymentExperiments').execute(state,user,booking.body.booking);
+      } else if(response.body.payment.status==="PENDING") {
         const generated=await state.send(user,"POST",`/payments/${user.paymentId}/simulate`,{outcome:state.config.payment.outcome,delivery:"manual"});
         if(!ok(generated)) return {result:"UNKNOWN",failure_reason:reason(generated)};
         const delivered=await state.send(user,"POST","/payments/webhooks/mock",generated.body.raw_body,{raw:true,signature:generated.body.signature});
@@ -163,6 +171,7 @@ function createEngine() {
       payment=await state.send(user,"GET",`/payments/${user.paymentId}`);
       if(!ok(booking)||!ok(payment)) return {result:"UNKNOWN",failure_reason:reason(!ok(booking)?booking:payment)};
       const status=payment.body.payment.status;
+      if(status==='REFUND_REQUIRED')await record.emit(state.id,'LATE_CAPTURE_OBSERVED',{userId:user.id,data:{payment_id:user.paymentId,booking_id:user.bookingId}});
       if(["SUCCEEDED","FAILED"].includes(status)) await record.emit(state.id,status==="SUCCEEDED"?"PAYMENT_SUCCEEDED":"PAYMENT_FAILED",
         {userId:user.id,data:{payment_id:user.paymentId,booking_id:user.bookingId,payment_status:status,booking_status:booking.body.booking.status}});
     }
@@ -175,7 +184,7 @@ function createEngine() {
     const bs=booking.body.booking.status,ps=payment?.body.payment.status;
     const result=bs==="CONFIRMED"&&ps==="SUCCEEDED"?"CONFIRMED":ps==="FAILED"?"PAYMENT_FAILED":
       bs==="CANCELLED"?"CANCELLED":bs==="PENDING"&&!state.config.payment.enabled?"HELD":ps==="REFUND_REQUIRED"?"REFUND_REQUIRED":"UNKNOWN";
-    return {result,booking_status:bs,payment_status:ps||null,...(result==="PAYMENT_FAILED"?{failure_reason:"provider_failure"}:{})};
+    return {result:user.transportUnknown?'UNKNOWN':result,booking_status:bs,payment_status:ps||null,...(result==="PAYMENT_FAILED"?{failure_reason:"provider_failure"}:{})};
   }
 
   async function finalize(state) {

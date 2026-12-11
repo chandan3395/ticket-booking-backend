@@ -2,7 +2,7 @@ const record=require("./recorder");
 const {delay}=require("./scheduling");
 
 function createHttpClient(state) {
-  return async function send(user,method,endpoint,body,{retryCount=0,signature=null,raw=false}={}) {
+  return async function send(user,method,endpoint,body,{retryCount=0,signature=null,raw=false,timeoutMs,deliveryAttempt,idempotencySuffix=''}={}) {
     if(state.controller.signal.aborted) return {failure:"stopped"};
     const remaining=state.config.execution.perUserRequestDelayMs-(Date.now()-(user.lastDispatch||0));
     if(remaining>0 && !await delay(remaining,state.controller.signal)) return {failure:"stopped"};
@@ -19,9 +19,11 @@ function createHttpClient(state) {
     let timedOut=false;
     const abort=()=>controller.abort();
     state.controller.signal.addEventListener("abort",abort,{once:true});
-    const timer=setTimeout(()=>{timedOut=true;controller.abort();},state.config.execution.requestTimeoutMs);
+    const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeoutMs??state.config.execution.requestTimeoutMs);
     const headers={"content-type":"application/json","x-simulation-run-id":state.id,"x-simulation-run-token":state.token};
-    if(endpoint.endsWith("/payments")) headers["idempotency-key"]=`sim:${state.id}:${user.id}:${user.journey}`;
+    if(endpoint.endsWith("/payments")) headers["idempotency-key"]=`sim:${state.id}:${user.id}:${user.journey}${idempotencySuffix}`;
+    if(deliveryAttempt!==undefined)headers['x-simulation-delivery-attempt']=String(deliveryAttempt);
+    if(endpoint.startsWith('/simulation/')&&endpoint.endsWith('/recover'))headers['x-simulation-control-token']=process.env.SIMULATION_CONTROL_TOKEN;
     if(endpoint.endsWith("/simulate")) headers["x-mock-simulation-token"]=process.env.MOCK_PAYMENT_SIMULATION_TOKEN;
     if(signature) headers["x-mock-signature"]=signature;
     const start=new Date();user.lastDispatch=start.getTime();state.active++;
@@ -33,7 +35,7 @@ function createHttpClient(state) {
     try {
       await record.dispatched(state.id,user.id||null,id,start,state.active);
       const result=await response;
-      if(result.failure) state.unknown=true;
+      if(result.failure) {state.unknown=true;user.transportUnknown=true;}
       await record.completed(state.id,user.id||null,id,result,result.completedAt);
       return result;
     } catch(error) {

@@ -61,3 +61,22 @@ test('real browser: save, load, clone, stop and re-run a saved scenario',async({
   await prior.getByRole('button',{name:'Re-run'}).click();await expect(page).toHaveURL(/#\/live\//);await expect(page.locator('.page-title .badge')).toHaveText('COMPLETED');
   await page.getByRole('button',{name:'Sign out',exact:true}).click();await expect(page.getByRole('heading',{name:'Open your workspace'})).toBeVisible();
 });
+
+test('real browser: configure delayed duplicate webhook retries and inspect persisted experiment results',async({page})=>{
+  page.on('response',async response=>{if(response.request().method()!=='POST'||!response.ok())return;
+    if(response.url().endsWith('/simulation/scenarios'))scenarios.push((await response.json()).scenario.id);
+    if(response.url().endsWith('/simulation/runs'))runs.push((await response.json()).run.id);
+  });
+  await page.goto('/');await page.getByLabel('Operator password').fill('frontend-test-operator-password');await page.getByRole('button',{name:'Sign in to SeatLab'}).click();
+  await page.getByRole('link',{name:'New scenario',exact:true}).click();await page.getByLabel('Scenario name',{exact:true}).fill('Browser payment faults');
+  await page.getByLabel('Seat count',{exact:false}).fill('1');await page.getByLabel('Virtual users',{exact:false}).fill('1');
+  await page.getByLabel('Enable advanced payment experiments').check();
+  await page.getByLabel('Additional duplicate deliveries').fill('1');await page.getByLabel('Temporary failures before success').fill('1');await page.getByLabel('Maximum webhook retries').fill('1');
+  await page.getByLabel('Payment outcome delivery delay (ms)').fill('100');
+  await page.getByRole('button',{name:'Start simulation',exact:true}).click();await expect(page).toHaveURL(/#\/live\//);
+  await expect(page.locator('.page-title .badge')).toHaveText('COMPLETED');await expect(page.getByLabel('S1 BOOKED')).toBeVisible();
+  await page.getByLabel('Event type filter').selectOption('Experiments');await expect(page.getByText('WEBHOOK RETRY SCHEDULED',{exact:true}).first()).toBeVisible();
+  await page.getByRole('link',{name:'Results',exact:false}).filter({hasNotText:'analysis'}).first().click();await page.getByRole('button',{name:'Run verification',exact:true}).click();
+  await expect(page.locator('.verdict-strip')).toContainText('VERIFIED');await expect(page.getByRole('heading',{name:'Payment experiments',exact:true})).toBeVisible();
+  await expect(page.getByText('duplicate acknowledgements',{exact:true})).toBeVisible();
+});

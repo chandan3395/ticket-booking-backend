@@ -17,7 +17,7 @@ router.use(async (req,res,next) => {
 });
 router.param("id", (req,res,next,id) => service.uuid(id) ? next() : res.status(400).json({error:"Invalid UUID"}));
 router.get("/capabilities", (req,res) => res.json({ schemaVersion:2, engine:true, verification:true, sse:true, frontend:true,
-  runPreparation:true, durableProvider:true, explicitPaymentRecovery:true }));
+  runPreparation:true, durableProvider:true, explicitPaymentRecovery:true, paymentExperiments:true }));
 router.post("/scenarios", async (req,res) => res.status(201).json({scenario:await service.createScenario(req.body || {})}));
 router.get("/scenarios/:id", async (req,res) => {
   const result = await pool.query("SELECT * FROM simulation_scenarios WHERE id=$1", [req.params.id]);

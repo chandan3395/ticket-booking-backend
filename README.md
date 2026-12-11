@@ -663,9 +663,116 @@ database enforces one active run. Screenshots are written to ignored `frontend/t
 
 ### Unsupported controls and limits
 
-Advanced payment probabilities/delays/timeouts, scripted duplicate/delayed/late events, webhook
-faults and invalid signatures are explicitly unavailable in the builder. Existing-event reuse,
-seat-subset constraints and run comparison are unsupported. There is no automatic recovery UI,
+Advanced payment and webhook experiments are now supported as described below. Existing-event reuse,
+seat-subset constraints and run comparison are unsupported. There is no standalone recovery UI,
 refund action, public account system or scenario editing in place; cloning creates a new record.
 Live data is provisional and can become stale during a connection failure; errors/reconnection
 state remain visible. Historical findings and correctness come from reports, not UI assumptions.
+
+### Frontend delivery validation (11 December 2026)
+
+| Command/check | Result |
+| --- | --- |
+| `npm test` (backend) | 148 passed across 11 suites, 14.848 seconds |
+| `npm --prefix frontend test` | 25 passed across 4 files, 992 ms |
+| `npm run test:browser` (frontend) | 2 Chromium/PostgreSQL flows passed, 11.3 seconds |
+| `npm --prefix frontend run build` | TypeScript and Vite passed |
+| `npm --prefix frontend run lint` | Passed |
+| Development proxy smoke check | Page, authenticated session and database overview passed through port 5173 |
+
+The browser flows cover save/load/clone/start, live persisted seats and traces, repeated verification,
+stopping and verifying an interrupted run, dashboard findings, history/re-run, settings, theme and
+mobile layout. They use actual HTTP and PostgreSQL; mocked API responses are confined to frontend
+unit/component tests. See blueprint section 20 for architecture, migration and remaining limitations.
+
+## Advanced payment and failure experiments
+
+In Scenario Builder, enable mock payments and **Enable advanced payment experiments**. Controls now
+support seeded success/failure probabilities, provider response delay, provider timeout, accepted
+order with lost response, delayed outcomes/webhooks, duplicate deliveries, reordered paired outcomes,
+invalid signatures, temporary 503 delivery failures, retry limits/intervals, delivery timeout and
+delayed acknowledgement. Hold controls support short simulation lifetimes, cancellation during
+payment, capture after expiry and competing payment attempts. Every operation uses real backend
+paths; live seat state and verification still come from PostgreSQL.
+
+Example `config` for the existing authenticated `POST /simulation/scenarios` endpoint:
+
+```json
+{
+  "schemaVersion": 2,
+  "fixture": { "capacity": 4, "pricePaise": 10000 },
+  "users": { "count": 4, "requestsPerUser": 1 },
+  "seatSelection": "distributed",
+  "seed": "payment-experiment-01",
+  "payment": {
+    "enabled": true,
+    "outcome": "SUCCESS",
+    "experiments": {
+      "successProbability": 0.75,
+      "outcomeDelayMs": 250,
+      "webhookDelayMs": 100,
+      "duplicateDeliveries": 1,
+      "temporaryFailures": 1,
+      "deliveryRetries": 2,
+      "deliveryIntervalMs": 100
+    }
+  }
+}
+```
+
+Wrap this config in `{ "name": "Payment experiment", "config": ... }`, then create/start a run
+through the existing API or dashboard. Omitted experiment fields receive documented defaults.
+Failure probability is `1 - successProbability`; editing either UI input updates both. Probability
+is ignored by explicitly ordered paired-event experiments, which exercise both outcomes.
+
+Useful configurations inside `payment.experiments`:
+
+- Ambiguous acceptance: `providerMode: "accepted_response_lost"`; set `recoverAmbiguous: true`
+  to explicitly reconcile durable provider acceptance. Without recovery the payment stays INITIATING.
+- No acceptance: `providerMode: "timeout", providerTimeoutMs: 500`; recovery reports unknown,
+  never creates an order or assumes failure.
+- Committed delivery with missing acknowledgement: `acknowledgementDelayMs: 500`,
+  `deliveryTimeoutMs: 100`, `deliveryRetries: 1`. The next delivery observes deduplication;
+  the run preserves transport uncertainty even if the booking is confirmed.
+- Late capture: `holdTtlMs: 1000, bookingAction: "expire"`. Capture follows the actual deadline
+  and produces REFUND_REQUIRED. With same-seat selection and multiple journeys, each next journey
+  sends another real hold request after the previous expired booking is settled.
+- Cancellation: `bookingAction: "cancel", cancelAfterMs: 100` cancels via HTTP before delivery.
+- Competing attempts: `competingAttempts: true` fails the first attempt, starts another, then
+  captures both; the superseded capture requires refund. Requires normal provider/single event order.
+- Reordering: `eventOrder: "success_then_failure"` delivers capture before the earlier-generated
+  failure. `failure_then_success` delivers the same logical pair in provider order.
+
+The Live Execution timeline's **Experiments** filter shows persisted schedules, provider faults,
+delivery failures/retries, late captures and recovery observations. Verification results include
+experiment metrics separately from execution, business success and correctness. Expected unresolved
+payments/refund obligations may yield INCONCLUSIVE; a timed-out request never becomes execution
+success merely because a later read observes confirmation.
+
+All controls are simulation-only and production-disabled. Individual delays are bounded to 10s,
+retries/duplicates to five, hold lifetime to 100–300000ms, and the existing request/concurrency/run
+duration limits still apply. Temporary 503s occur before processing; delayed acknowledgements occur
+after verified processing. Invalid signatures are rejected normally. No database mutation shortcut,
+external provider, credential exposure or automatic refund was added.
+
+Configuration, provider bytes, request traces and observations persist using existing tables; **no
+new migration is needed**. Scheduling timers remain process-local: stop cancels scheduling, and
+process restart leaves partial work for explicit recovery rather than automatically resuming jobs.
+Arbitrary fault scripting, probabilistic network faults, process-kill and corruption controls are
+not implemented. Seeds reproduce inputs, not race winners. See [API contracts](docs/FRONTEND_API_CONTRACTS.md)
+for exact defaults/bounds and [blueprint section 21](docs/SIMULATION_PLATFORM_BLUEPRINT.md) for design.
+
+Advanced experiment validation (11 December 2026):
+
+| Command | Actual result |
+| --- | --- |
+| `npm test` | **167 passed, 12 suites**, 0 snapshots, 21.897 seconds |
+| `npm --prefix frontend test` | **29 passed, 5 files**, 2.68 seconds |
+| `npm --prefix frontend run build` | TypeScript and Vite passed |
+| `npm --prefix frontend run lint` | Passed |
+| `npm run test:browser` from frontend | **3 passed**, Chromium + real HTTP/PostgreSQL, 15.4 seconds |
+| `git diff --check` | Passed |
+
+This adds 19 backend experiment tests, four frontend tests and one browser flow. The backend suite
+also retains the original 148 tests. Test helpers clean only their recorded test-database fixtures;
+do not run browser and backend suites concurrently against the shared test database.

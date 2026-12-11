@@ -14,7 +14,11 @@ function validateConfig(config) {
   object(config.fixture, ["capacity","pricePaise"], "fixture");
   integer(config.fixture.capacity,1,1000,"capacity");
   integer(config.fixture.pricePaise,1,2147483647,"pricePaise");
-  object(config.payment, config.schemaVersion === 1 ? ["outcome"] : ["enabled","outcome"], "payment");
+  object(config.payment, config.schemaVersion === 1 ? ["outcome"] : ["enabled","outcome","experiments"], "payment");
+  let experiments;
+  if(config.payment.experiments!==undefined) {
+    try {experiments=require('./paymentExperiments').validate(config.payment.experiments);} catch(error){invalid(error.message);}
+  }
   if (!["SUCCESS","FAILURE"].includes(config.payment.outcome)) invalid("Outcome must be SUCCESS or FAILURE");
   if (config.schemaVersion === 1) return config;
   const users = {count:1,requestsPerUser:1,...config.users};
@@ -46,9 +50,10 @@ function validateConfig(config) {
   if (typeof enabled !== "boolean" || typeof releasePendingHolds !== "boolean") invalid("enabled/releasePendingHolds must be boolean");
   const seed=config.seed ?? "simulation-v1";
   if (typeof seed !== "string" || !seed || seed.length>100) invalid("seed must contain 1–100 characters");
-  const budget=5+users.count*users.requestsPerUser*((enabled?7:2)+(releasePendingHolds?2:0)+retry.maxRetries);
+  const extra=experiments?4+((experiments.competingAttempts?3:experiments.eventOrder==='single'?1:2)*(1+(1+experiments.duplicateDeliveries)*(1+experiments.deliveryRetries))):0;
+  const budget=5+users.count*users.requestsPerUser*((enabled?7+extra:2)+(releasePendingHolds?2:0)+retry.maxRetries);
   if (budget>10000) invalid("Scenario exceeds the 10000 HTTP request budget");
-  return {...config,users,arrivals,execution,retry,seatSelection,seed,releasePendingHolds,payment:{...config.payment,enabled}};
+  return {...config,users,arrivals,execution,retry,seatSelection,seed,releasePendingHolds,payment:{...config.payment,enabled,...(experiments?{experiments}:{})}};
 }
 function executionConfig(saved) {
   validateConfig(saved);

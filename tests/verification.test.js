@@ -88,7 +88,8 @@ describe('Persisted-state correctness verification',()=>{
     const detail=await call('GET',`/simulation/runs/${run.id}/verifications/${report.id}`);
     expect(detail.body.report.evidence.bookings).toHaveLength(1);
     const serialized=JSON.stringify(detail.body);
-    for(const secret of ['user_email','token_hash','signature','raw_body','idempotency_key',run.token]) expect(serialized).not.toContain(secret);
+    // Rule descriptions can discuss signatures; signed bytes and credentials must never leak.
+    for(const secret of ['user_email','token_hash','"signature":','raw_body','idempotency_key',run.token,process.env.MOCK_PAYMENT_WEBHOOK_SECRET]) expect(serialized).not.toContain(secret);
   });
   test.each([
     ['AVAILABLE','seat.available','booking.association'],

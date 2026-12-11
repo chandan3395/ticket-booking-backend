@@ -190,6 +190,15 @@ function evaluate(s) {
     ...s.requests.filter(r=>!r.completed_at||r.failure_reason).map(r=>({request_id:r.id,status:r.status,reason:r.failure_reason})),
     ...(!s.run.engine_started_at?[{reason:'No engine execution exists for this run'}]:[])
   ],'Partial execution or transport ambiguity prevents a complete execution verdict.',true);
+  const injected=s.history.filter(e=>e.event_type==='PAYMENT_OUTCOME_SCHEDULED');
+  add('experiments.provider_evidence','Scheduled outcomes have durable provider evidence',injected.filter(e=>
+    !s.providerEvents.some(p=>p.id===e.payload?.event_id&&p.outcome===e.payload?.outcome&&
+      payments.get(String(e.payload?.payment_id))?.provider_order_id===p.order_id))
+    .map(e=>({event_id:e.id,provider_event_id:e.payload?.event_id})), 'Scheduled outcome does not match a persisted provider event.');
+  add('experiments.invalid_signature','Rejected signatures never enter the webhook ledger',s.requests.filter(r=>
+    r.endpoint==='/payments/webhooks/mock'&&r.http_status===400&&s.run.execution_config?.payment?.experiments?.invalidSignature&&
+    s.webhooks.some(w=>w.payment_id===r.payment_id)).map(r=>({request_id:r.id,payment_id:r.payment_id})),
+    'A rejected-event experiment also has an accepted ledger entry. Investigate legitimate recovery or other delivery; this snapshot cannot attribute acceptance to the rejected request.',true);
   return checks;
 }
 module.exports={evaluate};

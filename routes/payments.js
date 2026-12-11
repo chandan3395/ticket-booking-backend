@@ -33,10 +33,17 @@ function eventResponse(res, result) {
 
 router.post("/webhooks/mock", async (req, res) => {
   try {
-    return eventResponse(res, await receivePaymentEvent({
+    const fault=await require('../simulation/providerFaults').webhook(req,res);
+    if(fault===false)return;
+    const result=await receivePaymentEvent({
       rawBody: req.rawBody,
       signature: req.get("x-mock-signature"),
-    }));
+    });
+    if(fault?.delayMs) {
+      await require('../simulation/recorder').emit(fault.runId,'WEBHOOK_ACK_DELAY_INJECTED',{data:{delay_ms:fault.delayMs,event_id:req.body.id}});
+      await require('../simulation/scheduling').delay(fault.delayMs);
+    }
+    return eventResponse(res,result);
   } catch (error) {
     console.error("Mock webhook processing failed:", error.message);
     return res.status(500).json({ error: "Webhook processing failed" });
