@@ -9,6 +9,10 @@ function createApp({ simulation = pool.runtime.simulation, streamOptions } = {})
   if (simulation && !pool.runtime.simulation && process.env.NODE_ENV !== "test") throw new Error("Simulation requires dedicated profile");
   if (simulation && process.env.NODE_ENV === "production") throw new Error("Simulation is forbidden in production");
   const app = express();
+  if(simulation) {
+    app.locals.operatorSessions=require('./simulation/operatorSession').createOperatorSessions();
+    app.use((req,res,next)=>{if(req.url.startsWith('/api/'))req.url=req.url.slice(4);next();});
+  }
   if (simulation) app.locals.simulationEngine = require("./simulation/engine").createEngine();
   if (simulation) app.locals.eventStream = require("./simulation/eventStream").createEventStream(streamOptions);
   app.use(async (req,res,next) => {
@@ -29,6 +33,10 @@ function createApp({ simulation = pool.runtime.simulation, streamOptions } = {})
   }));
 
   app.use((req,res,next) => { req.body ??= {}; next(); });
+  if(simulation) {
+    app.use(express.static(require('node:path').join(__dirname,'frontend','dist')));
+    app.use('/simulation/session',app.locals.operatorSessions.routes());
+  }
   app.use(require("./simulation/requestContext").runScope(simulation));
   if (simulation) app.use("/simulation", require("./simulation/routes"));
 

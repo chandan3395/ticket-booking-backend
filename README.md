@@ -4,6 +4,10 @@ Node.js, Express, PostgreSQL, and Jest backend demonstrating concurrent seat hol
 transactional booking transitions, idempotent payments, and verified payment events.
 Payments use a local mock provider. No external gateway requests or money transfers occur.
 
+The React dashboard is now available. See [Frontend setup](#frontend-setup-and-operation) for
+operator sign-in, local development, builds and browser tests. The dashboard uses real APIs,
+persisted seat state, replayable SSE and immutable verification reports.
+
 ## Setup (Windows PowerShell)
 
 Install dependencies with `npm install`. Copy `.env.example` to `.env` and
@@ -154,7 +158,8 @@ database identity, rejects production, and acquires a database session lock allo
 simulation instance. The test-profile exception is available only in NODE_ENV=test.
 
 All controls require `x-simulation-control-token: <SIMULATION_CONTROL_TOKEN>`. Controls are
-not mounted in the ordinary app. The HTTP engine is available; no browser/session frontend exists.
+not mounted in the ordinary app. The dashboard also supports authenticated operator sessions;
+internal control/run/provider secrets remain server-side.
 
 ```powershell
 $base = "http://127.0.0.1:3001"
@@ -176,7 +181,7 @@ The manual flow above does not launch users. Starting the engine executes `payme
 
 | Control endpoint | Behavior |
 | --- | --- |
-| `GET /simulation/capabilities` | Reports engine available, schemaVersion 2, frontend unavailable |
+| `GET /simulation/capabilities` | Reports engine, verification, SSE and frontend available; schemaVersion 2 |
 | `POST /simulation/scenarios` | Creates immutable UUID scenario; validates supported config |
 | `GET /simulation/scenarios/:id` | Reads saved scenario |
 | `POST /simulation/runs` | `{scenario_id}` creates UUID run, snapshot and private capability |
@@ -338,8 +343,8 @@ order creation -> 202 INITIATING instead of falsely marking FAILED.
 
 ## Remaining work
 
-No frontend, automatic recovery/refund,
-probability/delay controls or browser authentication is present. Outbox rows record committed
+Automatic recovery/refund and configurable probability/delay controls remain future work.
+The frontend uses local operator sessions, not production multi-user accounts. Outbox rows record committed
 transitions; SSE uses separate publication positions on those rows, not their insertion IDs. Hold/event idempotency and full
 service extraction remain future work; existing hold changes are preserved. Legacy internal
 confirmation helpers remain for service tests and are not exposed by HTTP. Restricted database
@@ -449,9 +454,9 @@ Invoke-RestMethod -Uri "$base/simulation/runs/$runId/progress" -Headers $control
 ```
 
 `GET /simulation/runs/:id/stream` returns `text/event-stream`. It uses the existing control
-token and simulation-only restrictions. Never put tokens in query strings. Native browser
-`EventSource` cannot attach this custom header: a future frontend needs a fetch-based SSE reader
-or a separately designed session-auth flow. No browser authentication or frontend is added here.
+token or an authenticated operator session, with simulation-only restrictions. Never put tokens
+in query strings. The frontend uses authenticated fetch-based SSE with HttpOnly session cookies;
+CLI callers retain the existing custom-header contract.
 
 The first frame is `RUN_SNAPSHOT` with no event ID. It includes `id`, `status`, `started_at`,
 `finished_at`, `observed_at`, `configured_users`, and persisted counts:
@@ -528,3 +533,139 @@ SSE delivery verification: `npm test` — **10 suites passed, 140 tests passed, 
 events, replay/duplicates, late commits, rollback/concurrent publication, multiple clients,
 isolation/auth, heartbeats/disconnect, terminal runs, shutdown/restart, verification notifications
 and a 450-event backlog across bounded batches. Migration applied to test and simulation DBs.
+
+## Frontend setup and operation
+
+`frontend/` is a separate React + TypeScript + Vite package with its own pinned dependencies and
+lockfile. The backend remains CommonJS. Tested with Node 24.13.0. No charting library is added:
+tables, actual progress bars and measured response-time statistics are sufficient for this phase.
+
+Install from the repository root:
+
+```powershell
+npm ci
+npm --prefix frontend ci
+if (!(Test-Path .env.simulation)) { Copy-Item .env.simulation.example .env.simulation }
+if (!(Test-Path frontend/.env.local)) { Copy-Item frontend/.env.example frontend/.env.local }
+```
+
+Edit `.env.simulation` privately. Keep the existing database/provider/control configuration and
+set a **distinct private `SIMULATION_OPERATOR_PASSWORD` of at least 16 characters**. Placeholder
+passwords are rejected. `SIMULATION_UI_ORIGIN=http://127.0.0.1:5173` permits the Vite origin.
+Use `127.0.0.1` consistently in the URL. No database credentials, signing secrets or control/run
+tokens belong in frontend environment files or any `VITE_` variable.
+
+Frontend `.env.local` contains only:
+
+```dotenv
+VITE_API_BASE_URL=/api
+SIMULATION_BACKEND_URL=http://127.0.0.1:3001
+```
+
+The first variable is a public browser API prefix. The second is read only by Vite's server-side
+proxy. The browser uses same-origin `/api` requests with credentials and CSRF protection. Changing
+the proxy backend requires restarting Vite; Environment Settings can change the same-origin API
+base URL/prefix, not enable arbitrary cross-origin access. No permissive CORS or token-in-URL
+shortcut is introduced.
+
+Start development in two terminals, both initially at the repository root:
+
+```powershell
+# Terminal 1
+npm run migrate:simulation
+npm run start:simulation
+
+# Terminal 2
+npm --prefix frontend run dev
+```
+
+Open **http://127.0.0.1:5173** and sign in with the operator password. For a single-process static
+build, run `npm --prefix frontend run build`, then `npm run start:simulation`, and open
+**http://127.0.0.1:3001**. Express serves `frontend/dist` only in the simulation/test app. This
+remains a local educational simulation profile and is intentionally disabled in production.
+
+### Pages and data ownership
+
+- **Dashboard:** database totals, active execution count, recent scenarios/runs and findings from
+  the latest 20 verification reports. Empty data remains empty; unavailable data shows an error.
+- **Scenario Builder:** metadata, seats/price, all four selection/arrival modes, users/journeys,
+  concurrency/delays/timeouts/retries, fixed SUCCESS/FAILURE, seed, save/load/clone and start.
+  Shows request-budget validation and an execution preview before starting. Legacy v1 scenarios
+  display backend defaults. New runs always use isolated fixtures.
+- **Live Execution:** authoritative progress and seat reads every two seconds, user pagination,
+  request trace dialogs, actual payment counts, stop confirmation and SSE publication-order
+  timeline. Snapshot/replay never increments metrics. The timeline retains the latest 500 events,
+  filters actual records and deduplicates bigint IDs; 409 resets replay explicitly, and connection
+  loss reconnects with Last-Event-ID. Heartbeat inactivity triggers reconnect after 45 seconds.
+- **Run History:** server-paginated actual runs, scenario, times, users, bookings, execution and
+  verification statuses, detail/results links, and re-run as a new execution.
+- **Results & Analysis:** separate execution/business/correctness sections, measured durations,
+  check filters/evidence/entity IDs, archived records and repeat verification with historical reports.
+- **Environment:** same-origin API configuration, actual health/capability checks and environment
+  restrictions. No secret values are displayed. Light/dark theme and responsive navigation are included.
+
+Reusable UI components cover panels/metrics/status badges, empty/error/loading states, pagination,
+run tables, event timeline and trace dialog. `frontend/src/api/contracts.ts` inventories DTOs;
+`client.ts` centralizes fetch, credentials, CSRF and cancellation; `stream.ts` owns bounded parsing,
+reconnect and duplicate handling. See [the complete API inventory](docs/FRONTEND_API_CONTRACTS.md).
+
+### Minimal backend additions
+
+| Endpoint | Browser contract |
+| --- | --- |
+| `POST /simulation/session` | `{password}` -> `{authenticated,csrfToken,environment}` and HttpOnly SameSite=Strict cookie |
+| `GET /simulation/session` | Session availability/CSRF for a page reload; never internal tokens |
+| `DELETE /simulation/session` | Origin + `x-csrf-token`; revoke session |
+| `GET /simulation/overview` | `{totals,scenarios,runs,findings}` from persisted records |
+| `GET /simulation/scenarios`, `/simulation/runs` | `{items,total,limit,offset}`; limit 1–100 |
+| `GET /simulation/runs/:id/entities/seats`, `/bookings`, `/payments` | Redacted run-scoped `{items,nextCursor}`, limit 1–500, `after` |
+| Existing `/users` | Adds actual request/retry counts and latest observed request activity |
+| Existing `/requests?user_id=<uuid>` | Optional scoped user filter |
+| Existing `/progress` | Adds persisted payment counts |
+
+All browser paths also work under `/api`. Cookie-authenticated mutations require a trusted Origin
+and matching CSRF token. The backend limits login attempts, sessions and remembered capabilities;
+sessions expire after eight hours or backend restart. Logout/expiry terminates cookie-authorized
+streams. Origin checks permit the configured UI origin and loopback backend origin. Cookies are
+HttpOnly/SameSite on local HTTP; this is not an internet deployment/authentication solution.
+
+Browser run creation retains its capability in the session's server-side map (maximum 100 recent
+run capabilities), returning `{run}` without `run_token`. Internal/CLI callers retain `{run,run_token}`.
+Start uses the retained capability. An old unstarted run whose session/capability is gone cannot
+be adopted: re-run its immutable scenario. No capability rotation/bypass was added.
+
+Migration `1792800000000_dashboard-metadata.js` adds description/category defaults and a scenario
+list index. Existing scenarios/config snapshots are preserved; scenario immutability remains.
+Applied to test and simulation databases. No domain state machine or historical migration changed.
+
+### Frontend testing
+
+```powershell
+# Root: real PostgreSQL backend tests (configure .env.test first)
+npm run migrate:test
+npm test
+
+# Frontend unit/component/mocked API tests, build and lint
+npm --prefix frontend test
+npm --prefix frontend run build
+npm --prefix frontend run lint
+
+# Real Chromium + backend + PostgreSQL end-to-end flows
+Set-Location frontend
+npx playwright install chromium
+npm run test:browser
+```
+
+Browser tests start a test-only server on port 3187 using `ticket_booking_test`, test-only
+credentials and the built frontend. They create real fixtures and clean up only their recorded
+run/scenario IDs afterward. Do not run them concurrently with backend tests: the shared test
+database enforces one active run. Screenshots are written to ignored `frontend/test-results/`.
+
+### Unsupported controls and limits
+
+Advanced payment probabilities/delays/timeouts, scripted duplicate/delayed/late events, webhook
+faults and invalid signatures are explicitly unavailable in the builder. Existing-event reuse,
+seat-subset constraints and run comparison are unsupported. There is no automatic recovery UI,
+refund action, public account system or scenario editing in place; cloning creates a new record.
+Live data is provisional and can become stale during a connection failure; errors/reconnection
+state remain visible. Historical findings and correctness come from reports, not UI assumptions.

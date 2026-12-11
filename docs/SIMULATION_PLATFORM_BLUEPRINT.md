@@ -1,8 +1,8 @@
 # Ticket Booking Backend Simulation Platform â€” Implementation Blueprint
 
-Status: foundation, HTTP simulation engine, durable verification and replayable SSE implemented. Updated 11 December 2026.
+Status: foundation, HTTP simulation engine, durable verification, replayable SSE and React dashboard implemented. Updated 11 December 2026.
 
-**Section 19 is the current implementation status and supersedes the earlier remaining-work lists.**
+**Section 20 is the current implementation status and supersedes the earlier remaining-work lists.**
 Section 16 records the earlier foundation delivery. Earlier sections preserve the target architecture
 and original inspection; target features are not completion claims.
 
@@ -1366,3 +1366,122 @@ Remaining: frontend and its authenticated streaming transport, optional stream r
 policy, operational load testing, proxy-specific deployment validation and richer metrics. No
 frontend was built. No automatic repair, broker, external provider or changed booking behavior was
 introduced. Pre-existing historical evidence/causality limits in section 18 still apply.
+
+## 20. React engineering dashboard delivery (11 December 2026)
+
+This section supersedes earlier statements that the frontend remains unimplemented. The modular
+monolith, isolated simulation database, HTTP engine, committed events, read-only verification and
+existing CLI contracts remain the source of truth. No frontend booking outcomes are invented.
+The API inventory was written before implementation in `docs/FRONTEND_API_CONTRACTS.md`;
+`frontend/src/api/contracts.ts` contains the typed consumer contracts.
+
+### 20.1 Architecture and pages
+
+`frontend/` is an independent React/TypeScript/Vite package with its own lockfile, strict TypeScript,
+ESLint, Vitest/Testing Library and Playwright configuration. It uses HashRouter, a shared sidebar/header,
+reusable cards/tables/badges/dialogs, Lucide icons, responsive CSS and light/dark themes. No charting
+dependency was needed for the current numeric metrics and latency statistics.
+
+- Dashboard: persisted totals, recent scenarios/runs and recent report findings, with explicit empty,
+  loading and error states. Active-run totals refresh periodically.
+- Scenario Builder: metadata, isolated fixture size/price, user count/journeys, all four supported seat
+  strategies and arrival patterns, concurrency/delays/timeouts/retries, fixed SUCCESS/FAILURE payments,
+  seed, cleanup policy and pre-execution summary. Save/load/clone/start use real APIs. Saved scenarios
+  remain immutable; legacy configurations normalize using backend defaults rather than UI defaults.
+- Live Execution: persisted progress, payment/booking counts, authoritative seat states, paginated
+  users and request trace dialogs, filtered SSE publication timeline and confirmed stop control.
+- Run History: paginated records, observed booking counts, execution/latest verification status,
+  details/results links and re-run from the original scenario.
+- Results & Analysis: separate execution, business and correctness sections; immutable report-attempt
+  selection, repeated verification, check filters, entity IDs, evidence and archived report details.
+- Environment Settings: same-origin public API prefix, actual health/capabilities, connection and
+  simulation restrictions. No credential or internal provider configuration is displayed.
+
+### 20.2 Browser authentication and integration boundaries
+
+A separate local operator password establishes an opaque, eight-hour HttpOnly SameSite=Strict cookie.
+`simulation/operatorSession.js` implements login/read/logout, trusted-Origin validation, CSRF checks
+for mutations, bounded sessions and login rate limiting. Passwords must be at least 16 characters;
+the documented placeholder is rejected. Browser code never receives the control token, provider
+secret, database credentials or run capability. Only the CSRF value is held in frontend memory.
+
+Sessions and their run capabilities are held in backend memory. Cookie-authenticated run creation
+returns `{run}` and retains the capability server-side; start uses that capability through the
+existing engine validation. CLI callers retain `{run,run_token}` and existing token headers. A
+different or lost session cannot start that prepared run: create a fresh run from its saved scenario.
+Logout/expiry invalidates stream access on the next poll. This is local operator access, not a public
+multi-user authentication or deployment system. Sessions expire on backend restart.
+
+Express serves the built dashboard only in simulation/test mode and provides a same-origin `/api`
+alias. Vite development uses a plain `/api` proxy, with no authentication header injection. Browser
+configuration accepts only same-origin API prefixes. `SIMULATION_BACKEND_URL` is a server-side Vite
+proxy setting; `VITE_API_BASE_URL` is public. Backend secrets must never use a `VITE_` prefix.
+
+### 20.3 Minimal backend additions and migration
+
+- `GET/POST/DELETE /simulation/session`: session status, sign-in and sign-out.
+- `GET /simulation/overview`: actual run totals, recent scenarios/runs and bounded latest-report
+  findings. Missing aggregates are now database queries, not browser substitutes.
+- `GET /simulation/scenarios` and `/simulation/runs`: limit/offset collections with totals.
+- `GET /simulation/runs/:id/seats`, `/bookings`, `/payments`: bounded cursor collections containing
+  redacted, run-owned records. The browser does not receive emails or idempotency keys.
+- Existing users add actual request/retry counts and latest observed activity; requests accept a
+  run-scoped `user_id` filter; progress adds persisted payment totals. Capabilities now report frontend.
+- `POST /simulation/scenarios` accepts additive description/category metadata.
+
+New migration `1792800000000_dashboard-metadata.js` adds description/category defaults to scenarios
+and a creation-order index. Existing records/configuration snapshots and historical migrations are
+preserved. Applied to the test and dedicated simulation databases; no normal development database
+was migrated during this task. No booking/payment state behavior or engine lifecycle was rewritten.
+
+### 20.4 Live data and failure handling
+
+`api/client.ts` centralizes typed requests, cookie/CSRF handling, cancellation and visible HTTP errors.
+Expired sessions return the UI to sign-in. `api/stream.ts` uses authenticated fetch streaming with
+bounded parsing, run-ID checks, bigint publication cursors, duplicate suppression and exponential
+reconnection delay capped at 15 seconds. It sends Last-Event-ID on reconnect; a missing cursor (409)
+clears the displayed timeline and replays. A 45-second idle watchdog reconnects stalled streams.
+
+The timeline retains the latest 500 events and explicitly displays publication order. It never
+increments business metrics from event arrival. Live progress/seats/users refresh from persisted
+records every two seconds; older snapshots cannot regress newer progress. Unfinished request traces
+are labeled active or unobserved rather than asserted to be running. Live values remain provisional;
+durable reports establish correctness. Event delivery remains replayable at-least-once.
+
+### 20.5 Executed validation
+
+| Check | Exact result |
+| --- | --- |
+| Full backend `npm test` | 148 passed, 11 suites; 0 snapshots; 14.848 seconds |
+| Frontend `npm --prefix frontend test` | 25 passed, 4 files; 992 ms |
+| Chromium `npm run test:browser` in frontend | 2 passed; 11.3 seconds |
+| Frontend build | TypeScript and Vite passed |
+| Frontend lint | Passed |
+
+Eight new PostgreSQL-backed dashboard tests cover cookie auth/redaction, Origin/CSRF rejection,
+rate limiting, actual aggregates, server-held capabilities and engine execution, cross-session
+start rejection, logout and immutable scenario metadata. Existing 140 backend tests still pass.
+Frontend tests cover builder validation/defaults, mocked API errors/cancellation, SSE parsing,
+duplicates/reconnect/reset, persisted live state, empty/error rendering and verification results.
+
+Real Chromium tests run against the built UI, real Express server and PostgreSQL test database.
+They exercise sign-in, save/load/clone/start, actual successful payments and seats, SSE connection,
+trace inspection, repeated historical verification, stop and interrupted verification findings,
+history/re-run, settings, theme and mobile layout. Screenshots were inspected. These are two
+end-to-end flows, not a claim that every visual state or browser engine has been exhaustively tested.
+The test-only server and ID-scoped cleanup are isolated to ticket_booking_test; frontend browser
+and backend suites must not run concurrently against that shared database.
+
+### 20.6 Remaining gaps and limits
+
+Unsupported payment probabilities, provider delays/timeouts, scripted duplicate/delayed/late events,
+webhook faults and invalid signatures are labeled unavailable. Existing-event reuse, seat-subset
+constraints and run comparison remain unavailable. No recovery/refund mutation UI was added.
+The UI does not turn these controls into simulated success values or bypass isolation.
+
+The dashboard is intended for a trusted local operator. HTTPS deployment, persistent multi-user
+sessions, proxy-specific operational validation, high-volume UI/load testing and stream retention
+remain future work. Request traces are paginated; the live event window is bounded, and dashboard
+findings are a recent subset, not an exhaustive audit. Historical evidence limits from section 18
+still apply. Future payment behavior should first be implemented and verified in provider/engine
+contracts before enabling corresponding builder controls.

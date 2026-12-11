@@ -7,3 +7,8 @@ node_modules/
 coverage/
 
 !.env.simulation.example
+!frontend/.env.example
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+*.tsbuildinfo

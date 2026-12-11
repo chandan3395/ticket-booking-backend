@@ -7,6 +7,8 @@ const router = express.Router();
 
 router.use(async (req,res,next) => {
   service.assertEnabled();
+  res.set('Cache-Control','no-store');
+  if(!req.get('x-simulation-control-token')) return req.app.locals.operatorSessions.authenticate(req,res,next);
   if (!process.env.SIMULATION_CONTROL_TOKEN) return res.status(503).json({error:"Simulation control token is not configured"});
   if (!verifySimulationToken(req.get("x-simulation-control-token"),process.env.SIMULATION_CONTROL_TOKEN)) {
     return res.status(401).json({error:"Invalid simulation control token"});
@@ -14,7 +16,7 @@ router.use(async (req,res,next) => {
   next();
 });
 router.param("id", (req,res,next,id) => service.uuid(id) ? next() : res.status(400).json({error:"Invalid UUID"}));
-router.get("/capabilities", (req,res) => res.json({ schemaVersion:2, engine:true, verification:true, sse:true, frontend:false,
+router.get("/capabilities", (req,res) => res.json({ schemaVersion:2, engine:true, verification:true, sse:true, frontend:true,
   runPreparation:true, durableProvider:true, explicitPaymentRecovery:true }));
 router.post("/scenarios", async (req,res) => res.status(201).json({scenario:await service.createScenario(req.body || {})}));
 router.get("/scenarios/:id", async (req,res) => {
@@ -24,6 +26,10 @@ router.get("/scenarios/:id", async (req,res) => {
 router.post("/runs", async (req,res) => {
   if (!service.uuid(req.body?.scenario_id)) return res.status(400).json({error:"Invalid scenario UUID"});
   const result = await service.createRun(req.body.scenario_id);
+  if(result&&req.operator) {
+    if(req.operator.runs.size>=100) req.operator.runs.delete(req.operator.runs.keys().next().value);
+    req.operator.runs.set(result.run.id,result.run_token);delete result.run_token;
+  }
   return result ? res.status(201).json(result) : res.status(404).json({error:"Scenario not found"});
 });
 router.get("/runs/:id", async (req,res) => {
@@ -48,7 +54,9 @@ router.post("/runs/:id/recovery",async(req,res)=>{
 });
 router.post("/runs/:id/start",async(req,res)=>{
   const baseUrl=`http://127.0.0.1:${req.socket.localPort}`;
-  const run=await req.app.locals.simulationEngine.start(req.params.id,req.get("x-simulation-run-token"),baseUrl);
+  const token=req.operator?req.operator.runs.get(req.params.id):req.get('x-simulation-run-token');
+  if(req.operator&&!token)return res.status(409).json({error:'This session cannot start that run. Create a new run from the saved scenario.'});
+  const run=await req.app.locals.simulationEngine.start(req.params.id,token,baseUrl);
   return run ? res.status(202).json({run}) : res.status(404).json({error:"Run not found"});
 });
 for(const [path,table] of [["users","simulation_users"],["requests","simulation_request_attempts"],["events","domain_event_outbox"]]) {
@@ -60,13 +68,29 @@ for(const [path,table] of [["users","simulation_users"],["requests","simulation_
     if(!Number.isSafeInteger(cursor)||cursor<0) return res.status(400).json({error:"Invalid cursor"});
     const key=path==="users"?"ordinal":"id";
     const after=path==="users"?cursor-1:cursor;
-    const result=await pool.query(`SELECT * FROM ${table} WHERE run_id=$1 AND ${key}>$2 ORDER BY ${key} LIMIT $3`,[req.params.id,after,limit+1]);
+    if(req.query.user_id&&!service.uuid(req.query.user_id))return res.status(400).json({error:'Invalid user UUID'});
+    let result;
+    if(path==='users') result=await pool.query(`SELECT u.*,
+      (SELECT count(*)::int FROM simulation_request_attempts q WHERE q.user_id=u.id) AS request_count,
+      (SELECT count(*)::int FROM simulation_request_attempts q WHERE q.user_id=u.id AND q.retry_count>0) AS retry_count,
+      (SELECT method||' '||endpoint||' · '||status FROM simulation_request_attempts q WHERE q.user_id=u.id ORDER BY sequence DESC LIMIT 1) AS current_activity
+      FROM simulation_users u WHERE run_id=$1 AND ordinal>$2 ORDER BY ordinal LIMIT $3`,[req.params.id,after,limit+1]);
+    else if(path==='requests') result=await pool.query(`SELECT * FROM simulation_request_attempts WHERE run_id=$1 AND id>$2 AND ($4::uuid IS NULL OR user_id=$4) ORDER BY id LIMIT $3`,[req.params.id,after,limit+1,req.query.user_id||null]);
+    else result=await pool.query(`SELECT * FROM ${table} WHERE run_id=$1 AND ${key}>$2 ORDER BY ${key} LIMIT $3`,[req.params.id,after,limit+1]);
     const more=result.rows.length>limit,items=result.rows.slice(0,limit);
     const next=more?Number(items[items.length-1][key])+(path==="users"?1:0):null;
     return res.json({items,nextCursor:next});
   });
 }
 const verification=require('./verificationService');
+const dashboard=require('./dashboardQueries');
+router.get('/overview',async(req,res)=>res.json(await dashboard.overview()));
+router.get('/scenarios',async(req,res)=>res.json(await dashboard.scenarios(req.query)));
+router.get('/runs',async(req,res)=>res.json(await dashboard.runs(req.query)));
+router.get('/runs/:id/entities/:kind',async(req,res)=>{
+  if(!await service.getRun(req.params.id))return res.status(404).json({error:'Run not found'});
+  res.json(await dashboard.entities(req.params.id,req.params.kind,req.query));
+});
 router.get('/runs/:id/progress',async(req,res)=>{
   const progress=await require('./runProgress').getProgress(req.params.id);
   return progress?res.json({progress}):res.status(404).json({error:'Run not found'});

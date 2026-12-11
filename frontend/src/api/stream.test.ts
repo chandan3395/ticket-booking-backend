@@ -1,0 +1,12 @@
+import {it,expect,vi} from 'vitest';
+import {SseParser,newer,streamRun} from './stream';
+import type {DomainEvent} from './contracts';
+it('parses chunked multiline SSE and ignores heartbeat comments',()=>{const parser=new SseParser();expect(parser.feed(': heartbeat\n\nid: run:1\nev')).toEqual([]);expect(parser.feed('ent: USER_STARTED\ndata: {"a":\ndata: 1}\n\n')).toEqual([{id:'run:1',event:'USER_STARTED',data:'{"a":\n1}'}]);});
+it('deduplicates IDs without losing bigint precision or crossing runs',()=>{expect(newer('run:9007199254740993','run:9007199254740992','run')).toBe(true);expect(newer('run:2','run:2','run')).toBe(false);expect(newer('other:3','run:2','run')).toBe(false);});
+it('rejects oversized partial frames',()=>expect(()=>new SseParser().feed('a'.repeat(131073))).toThrow('limit'));
+it('reconnects with Last-Event-ID and delivers a duplicate only once',async()=>{const controller=new AbortController(),seen:string[]=[],statuses:string[]=[];const frame=(n:number)=>`id: run:${n}\nevent: USER_STARTED\ndata: ${JSON.stringify({run_id:'run',event_id:`run:${n}`})}\n\n`;
+  const fetcher=vi.fn().mockResolvedValueOnce(new Response(frame(1))).mockResolvedValueOnce(new Response(frame(1)+frame(2)));vi.stubGlobal('fetch',fetcher);
+  await streamRun('run',controller.signal,{snapshot:()=>{},reset:()=>{},status:s=>statuses.push(s),event:(e:DomainEvent)=>{seen.push(e.event_id);if(seen.length===2)controller.abort();}},1);
+  expect(seen).toEqual(['run:1','run:2']);expect(fetcher.mock.calls[1][1].headers).toEqual({'Last-Event-ID':'run:1'});expect(statuses).toContain('Reconnecting');});
+it('stops reconnecting when the session expires',async()=>{const fetcher=vi.fn().mockResolvedValue(new Response('{}',{status:401}));vi.stubGlobal('fetch',fetcher);const status=vi.fn();await streamRun('run',new AbortController().signal,{snapshot:()=>{},event:()=>{},reset:()=>{},status},1);expect(status).toHaveBeenCalledWith('Session expired');expect(fetcher).toHaveBeenCalledTimes(1);});
+it('resets an unavailable cursor and reads a fresh snapshot',async()=>{const controller=new AbortController(),reset=vi.fn();const fetcher=vi.fn().mockResolvedValueOnce(new Response('{}',{status:409})).mockResolvedValueOnce(new Response('event: RUN_SNAPSHOT\ndata: {"id":"run"}\n\n'));vi.stubGlobal('fetch',fetcher);await streamRun('run',controller.signal,{snapshot:()=>controller.abort(),event:()=>{},reset,status:()=>{}},1);expect(reset).toHaveBeenCalledOnce();expect(fetcher.mock.calls[1][1].headers).toEqual({});});

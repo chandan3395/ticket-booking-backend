@@ -10,13 +10,15 @@ function assertEnabled() {
 }
 const { validateConfig } = require("./scenarioSchema");
 
-async function createScenario({ name, config }) {
+async function createScenario({ name, config, description='', category='Custom' }) {
   assertEnabled(); config = validateConfig(config);
   if (typeof name !== "string" || !name.trim() || name.length > 200) {
     throw Object.assign(new Error("Scenario name must contain 1–200 characters"), { status: 422, code: "invalid_scenario" });
   }
-  return (await pool.query("INSERT INTO simulation_scenarios(id,name,config) VALUES($1,$2,$3) RETURNING *",
-    [crypto.randomUUID(),name.trim(),config])).rows[0];
+  if(typeof description!=='string'||description.length>2000||typeof category!=='string'||!category.trim()||category.length>80)
+    throw Object.assign(new Error('Invalid scenario description/category'),{status:422});
+  return (await pool.query("INSERT INTO simulation_scenarios(id,name,config,description,category) VALUES($1,$2,$3,$4,$5) RETURNING *",
+    [crypto.randomUUID(),name.trim(),config,description,category.trim()])).rows[0];
 }
 async function createRun(scenarioId) {
   assertEnabled();

@@ -1,0 +1,2 @@
+export const up=pgm=>pgm.sql(`ALTER TABLE simulation_scenarios ADD COLUMN description varchar(2000) NOT NULL DEFAULT '', ADD COLUMN category varchar(80) NOT NULL DEFAULT 'Custom'; CREATE INDEX simulation_scenarios_created_idx ON simulation_scenarios(created_at,id);`);
+export const down=pgm=>pgm.sql('ALTER TABLE simulation_scenarios DROP COLUMN description,DROP COLUMN category; DROP INDEX simulation_scenarios_created_idx;');

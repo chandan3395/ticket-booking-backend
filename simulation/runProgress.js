@@ -16,7 +16,10 @@ async function getProgress(runId) {
     (SELECT jsonb_build_object('total',count(*),'confirmed',count(*) FILTER(WHERE b.status='CONFIRMED'),
       'pending',count(*) FILTER(WHERE b.status='PENDING'),'cancelled',count(*) FILTER(WHERE b.status='CANCELLED'),
       'expired',count(*) FILTER(WHERE b.status='EXPIRED')) FROM bookings b JOIN seats s ON s.id=b.seat_id
-      JOIN events e ON e.id=s.event_id WHERE e.simulation_run_id=r.id) AS bookings
+      JOIN events e ON e.id=s.event_id WHERE e.simulation_run_id=r.id) AS bookings,
+    (SELECT jsonb_build_object('total',count(*),'successful',count(*) FILTER(WHERE p.status='SUCCEEDED'),
+      'failed',count(*) FILTER(WHERE p.status='FAILED'),'unresolved',count(*) FILTER(WHERE p.status IN ('INITIATING','PENDING','REFUND_REQUIRED')))
+      FROM payments p JOIN bookings b ON b.id=p.booking_id JOIN seats s ON s.id=b.seat_id JOIN events e ON e.id=s.event_id WHERE e.simulation_run_id=r.id) AS payments
     FROM simulation_runs r WHERE r.id=$1`,[runId]);
   return row||null;
 }

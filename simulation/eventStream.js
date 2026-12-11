@@ -27,7 +27,7 @@ function createEventStream({pollMs=500,heartbeatMs=15000,maxClients=100,maxPerRu
   }
   async function tick() {
     const groups=new Map();
-    for(const c of clients) {if(!groups.has(c.runId)) groups.set(c.runId,[]);groups.get(c.runId).push(c);}
+    for(const c of clients) {if(c.authorized&&!c.authorized()){close(c);continue;}if(!groups.has(c.runId)) groups.set(c.runId,[]);groups.get(c.runId).push(c);}
     for(const [runId,watchers] of groups) {
       if(stopped) break;
       try {
@@ -69,7 +69,7 @@ function createEventStream({pollMs=500,heartbeatMs=15000,maxClients=100,maxPerRu
     res.status(200).set({'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform',
       Connection:'keep-alive','X-Accel-Buffering':'no'});
     res.flushHeaders();
-    const client={runId,cursor,res,lastWrite:Date.now()};clients.add(client);
+    const client={runId,cursor,res,lastWrite:Date.now(),authorized:req.operator?()=>req.app.locals.operatorSessions.isActive(req.operator.token):null};clients.add(client);
     client.onDrain=()=>{client.blocked=false;};res.on('drain',client.onDrain);
     res.once('close',()=>remove(client));res.once('error',()=>remove(client));
     // Snapshot is current state, not an outbox event: it has no ID and does not advance replay.

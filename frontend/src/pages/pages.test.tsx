@@ -1,0 +1,23 @@
+import {render,screen,fireEvent,waitFor} from '@testing-library/react';
+import {MemoryRouter,Routes,Route} from 'react-router-dom';
+import {it,expect,vi} from 'vitest';
+import {api} from '../api/client';
+import {Dashboard} from './Dashboard';
+import {ScenarioBuilder} from './ScenarioBuilder';
+import {ReportView} from './Results';
+import {Live,mergeProgress} from './Live';
+import {progress,report} from '../test/fixtures';
+import {defaults} from './scenarioModel';
+vi.mock('../api/stream',()=>({streamRun:vi.fn().mockResolvedValue(undefined)}));
+it('renders empty real collections without invented activity',async()=>{vi.spyOn(api,'overview').mockResolvedValue({totals:{total:0,completed:0,failed:0,active:0},scenarios:[],runs:[],findings:[]});render(<MemoryRouter><Dashboard/></MemoryRouter>);expect(await screen.findByText('No runs yet')).toBeInTheDocument();expect(screen.getByText('No recorded findings')).toBeInTheDocument();});
+it('renders retryable backend failure',async()=>{vi.spyOn(api,'overview').mockRejectedValue(new Error('Database unavailable'));render(<MemoryRouter><Dashboard/></MemoryRouter>);expect(await screen.findByRole('alert')).toHaveTextContent('Database unavailable');expect(screen.getByRole('button',{name:'Retry'})).toBeInTheDocument();});
+it('builder validates before sending and marks advanced payment controls unavailable',async()=>{vi.spyOn(api,'scenarios').mockResolvedValue({items:[],total:0,offset:0,limit:20});const save=vi.spyOn(api,'save');render(<MemoryRouter><ScenarioBuilder/></MemoryRouter>);fireEvent.click(screen.getByRole('button',{name:'Start simulation'}));expect(await screen.findByText('Enter a name with 1–200 characters.')).toBeInTheDocument();expect(save).not.toHaveBeenCalled();expect(screen.getByText('Advanced experiments · unavailable')).toBeInTheDocument();});
+it('renders separate execution, business and correctness evidence',()=>{render(<ReportView report={report}/>);expect(screen.getByText('COMPLETED')).toBeInTheDocument();expect(screen.getByText('INCONCLUSIVE')).toBeInTheDocument();expect(screen.getByText('1 confirmed bookings')).toBeInTheDocument();fireEvent.change(screen.getByLabelText('Check status'),{target:{value:'WARNING'}});expect(screen.queryByText('One booking per seat')).not.toBeInTheDocument();expect(screen.getByText('Missing historical evidence.')).toBeInTheDocument();});
+it('does not regress persisted progress when an older snapshot is replayed',()=>{const older={...progress,observed_at:'2026-12-11T09:00:00Z',bookings:{...progress.bookings,confirmed:0}};expect(mergeProgress(progress,older)).toBe(progress);});
+it('live view uses persisted seat state and actual progress',async()=>{
+  vi.spyOn(api,'run').mockResolvedValue({run:{id:'run',scenario_id:'scenario',status:'COMPLETED',created_at:progress.observed_at,started_at:progress.started_at,finished_at:progress.finished_at,config_snapshot:defaults,execution_config:defaults,finish_reason:null}});
+  vi.spyOn(api,'progress').mockResolvedValue({progress});vi.spyOn(api,'scenario').mockResolvedValue({scenario:{id:'scenario',name:'Actual backend experiment',description:'',category:'Custom',config:defaults,created_at:progress.observed_at}});
+  vi.spyOn(api,'seats').mockResolvedValue({items:[{id:1,seat_number:'S1',status:'BOOKED',hold_expires_at:null}],nextCursor:null});vi.spyOn(api,'users').mockResolvedValue({items:[],nextCursor:null});
+  render(<MemoryRouter initialEntries={['/live/run']}><Routes><Route path="/live/:id" element={<Live/>}/></Routes></MemoryRouter>);
+  expect(await screen.findByLabelText('S1 BOOKED')).toBeInTheDocument();await waitFor(()=>expect(screen.getByText('Actual backend experiment')).toBeInTheDocument());expect(screen.getByText('0 active or unobserved')).toBeInTheDocument();
+});
