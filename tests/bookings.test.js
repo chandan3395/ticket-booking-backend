@@ -92,9 +92,9 @@ describe("Booking lifecycle endpoints", () => {
 
   test("does not confirm a cancelled booking again", async () => {
     await request(app).post(`/bookings/${bookingId}/cancel`);
-    const { confirmBookingTransaction } = require("../services/bookingService");
-    const result = await confirmBookingTransaction(bookingId);
-    expect(result.outcome).toBe("not_pending");
+    const { createPaymentIntent } = require("../services/paymentService");
+    const result = await createPaymentIntent({bookingId, idempotencyKey: `cancelled:${bookingId}`});
+    expect(result.outcome).toBe("booking_not_pending");
   });
 
   test("rejects invalid booking IDs", async () => {

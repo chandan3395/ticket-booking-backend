@@ -26,3 +26,8 @@ export interface Report {id:string;run_id:string;snapshot_at:string;created_at:s
 export interface Overview {totals:{total:number;completed:number;failed:number;active:number};scenarios:Scenario[];runs:Run[];findings:{run_id:string;verification_id:string;created_at:string;check:Check}[]}
 export interface Session {authenticated:boolean;csrfToken?:string;environment?:string}
 export interface Capabilities {schemaVersion:number;engine:boolean;verification:boolean;sse:boolean;frontend:boolean}
+export interface Metric {value:number|string|null;unit:string;reason:string|null;samples?:number}
+export interface ComparisonRun {run_id:string;scenario_id:string;scenario_name:string;status:RunStatus;created_at:string;snapshot_at:string;verification_id:string|null;verifier_version:number|null;configuration:Config;metrics:Record<string,Metric>;failure_categories:Record<string,number>;checks:(Check&{evidence_total:number})[];timeline:{id:string;type:string;entity_type:string;entity_id:string;old_status:string|null;new_status:string|null;occurred_at:string}[];timeline_total:number;limitations:string[]}
+export interface Comparison {schema_version:number;generated_at:string;runs:ComparisonRun[];definitions:{key:string;group:string;label:string;unit:string}[];configuration_differences:{key:string;values:unknown[]}[];warnings:string[]}
+export interface ExportReport {id:string;created_at?:string;document:Comparison}
+export interface RunSelection {run_id:string;verification_id?:string|null}

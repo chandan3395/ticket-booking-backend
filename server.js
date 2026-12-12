@@ -49,15 +49,18 @@ function createApp({ simulation = pool.runtime.simulation, streamOptions } = {})
 
   app.get("/events", async (req, res) => {
     try {
+      const limit=Number(req.query.limit||100),afterId=Number(req.query.afterId||0);
+      if(!Number.isInteger(limit)||limit<1||limit>500||!Number.isInteger(afterId)||afterId<0||afterId>2147483647)return res.status(400).json({error:'Invalid event pagination'});
       const result = await pool.query(
         `SELECT id, name, venue, starts_at, capacity, price_paise
-         FROM events WHERE ($1::uuid IS NULL OR simulation_run_id=$1) ORDER BY id`,
-        [req.simulationRun?.id || null]
+         FROM events WHERE ($1::uuid IS NULL OR simulation_run_id=$1) AND id>$2 ORDER BY id LIMIT $3`,
+        [req.simulationRun?.id || null,afterId,limit+1]
       );
       return res.status(200).json({
         status: "ok",
-        count: result.rows.length,
-        events: result.rows,
+        count: Math.min(result.rows.length,limit),
+        events: result.rows.slice(0,limit),
+        nextCursor: result.rows.length>limit?result.rows[limit-1].id:null,
       });
     } catch (error) {
       console.error("Failed to fetch events:", error.message);

@@ -1,88 +1,6 @@
 const pool = require("../db");
 
-// Must be called inside a transaction. All lifecycle mutations lock seat, then booking.
-async function confirmBooking(client, bookingId) {
-  const lookup = await client.query(
-    "SELECT seat_id FROM bookings WHERE id = $1",
-    [bookingId]
-  );
-  if (!lookup.rowCount) return { outcome: "not_found" };
-
-  const seatId = lookup.rows[0].seat_id;
-  const seatResult = await client.query(
-    `SELECT id, status, hold_expires_at
-     FROM seats WHERE id = $1 FOR UPDATE`,
-    [seatId]
-  );
-  const bookingResult = await client.query(
-    `SELECT id, seat_id, status, hold_expires_at
-     FROM bookings WHERE id = $1 FOR UPDATE`,
-    [bookingId]
-  );
-  if (!seatResult.rowCount || !bookingResult.rowCount) {
-    return { outcome: "not_found" };
-  }
-
-  const seat = seatResult.rows[0];
-  const booking = bookingResult.rows[0];
-  if (booking.status !== "PENDING") return { outcome: "not_pending" };
-
-  const clock = await client.query("SELECT clock_timestamp() AS now");
-  const now = new Date(clock.rows[0].now);
-  const expired =
-    !seat.hold_expires_at ||
-    !booking.hold_expires_at ||
-    new Date(seat.hold_expires_at) <= now ||
-    new Date(booking.hold_expires_at) <= now;
-
-  if (seat.status === "HELD" && !expired) {
-    await client.query(
-      "UPDATE bookings SET status = 'CONFIRMED' WHERE id = $1",
-      [bookingId]
-    );
-    await client.query(
-      `UPDATE seats SET status = 'BOOKED', hold_expires_at = NULL
-       WHERE id = $1 AND status = 'HELD'`,
-      [seatId]
-    );
-    return { outcome: "confirmed" };
-  }
-
-  if (expired) {
-    await client.query(
-      "UPDATE bookings SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING'",
-      [bookingId]
-    );
-    if (seat.status === "HELD") {
-      await client.query(
-        `UPDATE seats SET status = 'AVAILABLE', hold_expires_at = NULL
-         WHERE id = $1 AND status = 'HELD'`,
-        [seatId]
-      );
-    }
-    return { outcome: "hold_expired" };
-  }
-
-  return { outcome: "seat_unavailable" };
-}
-
-async function confirmBookingTransaction(bookingId) {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const result = await confirmBooking(client, bookingId);
-    await client.query("COMMIT");
-    return result;
-  } catch (error) {
-    try { await client.query("ROLLBACK"); } catch (rollbackError) {
-      console.error("Rollback failed:", rollbackError.message);
-    }
-    throw error;
-  } finally {
-    client.release();
-  }
-}
-
+// Booking confirmation belongs exclusively to paymentService.receivePaymentEvent.
 async function cancelBookingTransaction(bookingId) {
   const client = await pool.connect();
   try {
@@ -185,8 +103,6 @@ async function getBooking(bookingId) {
 }
 
 module.exports = {
-  confirmBooking,
-  confirmBookingTransaction,
   cancelBookingTransaction,
   getBooking,
 };

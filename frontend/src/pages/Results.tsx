@@ -1,3 +1,4 @@
+import {ExportActions} from './Comparison';
 import {useState} from 'react';
 import {Link,useParams,useSearchParams} from 'react-router-dom';
 import {api} from '../api/client';
@@ -15,11 +16,12 @@ export function ReportView({report}:{report:Report}){const [filter,setFilter]=us
 export function Results(){const {id=''}=useParams(),[search,setSearch]=useSearchParams(),[offset,setOffset]=useState(0),[busy,setBusy]=useState(false),[error,setError]=useState(''),[revision,setRevision]=useState(0);
   const reports=useResource(s=>api.reports(id,offset,s),`${id}:${offset}:${revision}`),run=useResource(s=>api.run(id,s),`${id}:${revision}`),selected=search.get('report')||reports.data?.items[0]?.id;
   const detail=useResource<{report:Report|null}>(s=>selected?api.report(id,selected,s):Promise.resolve({report:null}),`${id}:${selected||''}`);
+  const exports=useResource(s=>api.exportList(id,s),`${id}:${revision}`);
   const terminal=run.data&&['COMPLETED','INTERRUPTED','STOPPED','FAILED'].includes(run.data.run.status);
   async function verify(){setBusy(true);setError('');try{const {report}=await api.verify(id);setSearch({report:report.id});setOffset(0);setRevision(n=>n+1);}catch(e){setError((e as Error).message);}finally{setBusy(false);}}
   return <><PageTitle eyebrow={`INVESTIGATE / RUN ${short(id)}`} title="Results & analysis" description="Execution, business outcomes and correctness — independently measured." actions={<><Link className="button" to={`/live/${id}`}>Open execution</Link><button className="primary" disabled={busy||!terminal} onClick={verify}>{busy?'Verifying persisted state…':'Run verification'}</button></>}/>
     {!terminal&&run.data&&<p className="hint">Verification requires a terminal run. Current status: {run.data.run.status}.</p>}{error&&<ErrorState error={error}/>}{run.error&&<ErrorState error={run.error} retry={run.retry}/>}
     <Panel title="Verification history" aside={<button onClick={()=>setRevision(n=>n+1)}>Refresh reports</button>}>{reports.loading?<Loading/>:reports.error?<ErrorState error={reports.error} retry={reports.retry}/>:reports.data?.items.length?<><div className="report-tabs">{reports.data.items.map(r=><button className={selected===r.id?'selected':''} key={r.id} onClick={()=>setSearch({report:r.id})}><Badge value={r.summary.correctness.status}/><span>{date(r.created_at)}<small>{short(r.id)}</small></span></button>)}</div><Pagination label="Historical attempts are never overwritten" previous={offset?()=>setOffset(Math.max(0,offset-20)):undefined} next={reports.data.items.length===20?()=>setOffset(offset+20):undefined}/></>:<Empty title="No verification report yet">Run verification when execution reaches a terminal state. HTTP responses alone cannot establish correctness.</Empty>}</Panel>
-    {selected&&(detail.loading?<Loading/>:detail.error?<ErrorState error={detail.error} retry={detail.retry}/>:detail.data?.report&&<ReportView report={detail.data.report}/>)}
+    <Panel title="Export and report preview">{terminal&&<ExportActions key={selected||id} selections={[{run_id:id,verification_id:selected}]}/>}<p className="section-note">Exports pin the selected verification attempt. Open the saved report for a detailed preview, charts and download links.</p>{exports.data?.items.map(r=><p key={r.id}><Link to={`/reports/${r.id}`}>Saved report · {date(r.created_at)}</Link></p>)}{exports.error&&<ErrorState error={exports.error} retry={exports.retry}/>}</Panel>{selected&&(detail.loading?<Loading/>:detail.error?<ErrorState error={detail.error} retry={detail.retry}/>:detail.data?.report&&<ReportView report={detail.data.report}/>)}
   </>;
 }

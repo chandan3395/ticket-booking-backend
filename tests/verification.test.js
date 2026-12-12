@@ -83,6 +83,8 @@ describe('Persisted-state correctness verification',()=>{
     expect(report.summary.failed_http_requests).toBe(1);expect(report.summary.retry_count).toBe(0);
     expect(report.summary.response_time_ms.samples).toBe(run.snapshot.requests.length);
     expect(report.summary.response_time_ms.p95).toBeGreaterThanOrEqual(0);
+    expect(report.summary.response_time_ms.p99).toBeNull();
+    expect(report.verifier_version).toBe(3);
     expect(report.summary.execution.success).toBe(true);expect(report.summary.overall_outcome).toBe('VERIFIED');
     expect(report.checks.every(c=>c.check_id&&c.name&&c.explanation&&c.verified_at&&Array.isArray(c.evidence))).toBe(true);
     const detail=await call('GET',`/simulation/runs/${run.id}/verifications/${report.id}`);
@@ -198,6 +200,14 @@ describe('Persisted-state correctness verification',()=>{
     const run=await call('POST','/simulation/runs',{scenario_id:scenario.body.scenario.id});runs.push(run.body.run.id);
     expect((await call('POST',`/simulation/runs/${run.body.run.id}/verifications`)).status).toBe(409);
     expect((await call('GET',`/simulation/runs/${run.body.run.id}/verifications`,undefined,{'x-simulation-control-token':'wrong'})).status).toBe(401);
+  });
+
+  test('oversized persisted evidence is refused without saving a partial verification',async()=>{
+    const run=await fixture();
+    await pool.query(`INSERT INTO domain_event_outbox(run_id,entity_type,entity_id,operation,source,event_type,payload)
+      VALUES($1::uuid,'simulation_run',($1::uuid)::text,'OBSERVED','engine','AUDIT_SIZE_FIXTURE',jsonb_build_object('test',repeat('x',20000001)))`,[run.id]);
+    await expect(verification.verify(run.id)).rejects.toMatchObject({status:413});
+    expect(await verification.list(run.id)).toHaveLength(0);
   });
 
   async function manual() {

@@ -11,9 +11,13 @@ const runSelect=`SELECT r.id,r.scenario_id,r.status,r.created_at,r.started_at,r.
   (SELECT count(*)::int FROM bookings b JOIN seats s ON s.id=b.seat_id JOIN events e ON e.id=s.event_id WHERE e.simulation_run_id=r.id AND b.status='CONFIRMED') AS confirmed_bookings,
   (SELECT summary->'correctness'->>'status' FROM simulation_verifications v WHERE v.run_id=r.id ORDER BY v.created_at DESC,v.id DESC LIMIT 1) AS verification_status
   FROM simulation_runs r JOIN simulation_scenarios sc ON sc.id=r.scenario_id`;
-async function runs(query) {const {limit,offset}=page(query);return {
-  items:(await pool.query(`${runSelect} ORDER BY r.created_at DESC,r.id DESC LIMIT $1 OFFSET $2`,[limit,offset])).rows,
-  total:(await pool.query('SELECT count(*)::int AS n FROM simulation_runs')).rows[0].n,limit,offset};}
+async function runs(query) {const {limit,offset}=page(query);
+  const status=query.status||null,search=query.search||'',sort=query.sort||'newest';
+  if(status&&!['CREATED','PREPARING','RUNNING','STOPPING','STOPPED','INTERRUPTED','FAILED','COMPLETED'].includes(status)||typeof search!=='string'||search.length>100||!['newest','oldest','scenario'].includes(sort))throw Object.assign(new Error('Invalid run filter/sort'),{status:400});
+  const where=" WHERE ($3::text IS NULL OR r.status=$3) AND sc.name ILIKE '%'||$4||'%'";
+  const order={newest:'r.created_at DESC,r.id DESC',oldest:'r.created_at,r.id',scenario:'sc.name,r.created_at DESC,r.id'}[sort];return {
+  items:(await pool.query(`${runSelect}${where} ORDER BY ${order} LIMIT $1 OFFSET $2`,[limit,offset,status,search])).rows,
+  total:(await pool.query("SELECT count(*)::int AS n FROM simulation_runs r JOIN simulation_scenarios sc ON sc.id=r.scenario_id WHERE ($1::text IS NULL OR r.status=$1) AND sc.name ILIKE '%'||$2||'%'",[status,search])).rows[0].n,limit,offset};}
 async function overview() {
   const totals=(await pool.query(`SELECT count(*)::int AS total,count(*) FILTER(WHERE status='COMPLETED')::int AS completed,
     count(*) FILTER(WHERE status='FAILED')::int AS failed,count(*) FILTER(WHERE status IN ('PREPARING','RUNNING','STOPPING'))::int AS active FROM simulation_runs`)).rows[0];

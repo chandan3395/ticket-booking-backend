@@ -3,6 +3,13 @@ const app = require("../server");
 const pool = require("../db");
 
 describe("Seat hold integration tests", () => {
+  test.each([
+    ['/seats/2147483648/hold', 'test@example.test'],
+    ['/seats/1/hold', 'a'.repeat(250)+'@example.test'],
+  ])('rejects out-of-schema input before SQL: %s', async (endpoint,email) => {
+    const response=await request(app).post(endpoint).send({user_email:email});
+    expect(response.status).toBe(400);
+  });
   let eventId;
   let seatId;
 

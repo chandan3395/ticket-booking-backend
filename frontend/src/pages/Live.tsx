@@ -8,6 +8,7 @@ import {Badge,Empty,ErrorState,Loading,Metrics,PageTitle,Pagination,Panel,durati
 import {EventTimeline} from '../components/EventTimeline';
 import {TraceDialog} from '../components/TraceDialog';
 export const mergeProgress=(previous:Progress|undefined,next:Progress)=>!previous||previous.id!==next.id||new Date(next.observed_at)>=new Date(previous.observed_at)?next:previous;
+export const mergeEvent=(previous:DomainEvent[],next:DomainEvent)=>previous.some(e=>e.event_id===next.event_id)?previous:[...previous,next].sort((a,b)=>BigInt(a.stream_position)<BigInt(b.stream_position)?-1:1).slice(-500);
 export function Live(){const {id=''}=useParams();const [run,setRun]=useState<Run>(),[scenario,setScenario]=useState(''),[progress,setProgress]=useState<Progress>(),[seats,setSeats]=useState<Seat[]>([]),[users,setUsers]=useState<Page<VirtualUser>>(),[events,setEvents]=useState<DomainEvent[]>([]),[connection,setConnection]=useState('Connecting'),[error,setError]=useState(''),[stopError,setStopError]=useState(''),[stopping,setStopping]=useState(false),[selected,setSelected]=useState<VirtualUser>(),[cursors,setCursors]=useState([0]),[refresh,setRefresh]=useState(0);
   const after=cursors.at(-1)!;
   useEffect(()=>{setRun(undefined);setProgress(undefined);setEvents([]);setSeats([]);setUsers(undefined);setCursors([0]);},[id]);
@@ -20,7 +21,7 @@ export function Live(){const {id=''}=useParams();const [run,setRun]=useState<Run
     }catch(e){if(!disposed)setError((e as Error).message);}finally{if(!disposed)timer=setTimeout(update,2000);}};
     void update();return()=>{disposed=true;controller.abort();clearTimeout(timer);};
   },[id,after,refresh]);
-  useEffect(()=>{const controller=new AbortController();void streamRun(id,controller.signal,{snapshot:p=>setProgress(old=>mergeProgress(old,p)),event:e=>setEvents(old=>[...old,e].slice(-500)),status:setConnection,reset:()=>setEvents([])});return()=>controller.abort();},[id,refresh]);
+  useEffect(()=>{const controller=new AbortController();void streamRun(id,controller.signal,{snapshot:p=>setProgress(old=>mergeProgress(old,p)),event:e=>setEvents(old=>mergeEvent(old,e)),status:setConnection,reset:()=>setEvents([])});return()=>controller.abort();},[id,refresh]);
   async function stop(){if(!window.confirm('Stop scheduling this simulation? Already committed operations remain and may require recovery.'))return;setStopping(true);setStopError('');try{await api.stop(id);setRefresh(n=>n+1);}catch(e){setStopError((e as Error).message);}finally{setStopping(false);}}
   const status=progress?.status||run?.status,canStop=status&&['CREATED','PREPARING','RUNNING','STOPPING'].includes(status);
   return <><PageTitle eyebrow={`OBSERVE / RUN ${short(id)}`} title={scenario||'Live execution'} description="Persisted state, refreshed every 2 seconds. Events arrive in publication order." actions={<><Badge value={status}/>{canStop&&<button className="danger" disabled={stopping} onClick={stop}><Square size={13}/>{stopping?'Stopping…':'Stop run'}</button>}<Link className="button" to={`/results/${id}`}>Results <ArrowUpRight size={15}/></Link></>}/>

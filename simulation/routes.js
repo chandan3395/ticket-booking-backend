@@ -83,6 +83,25 @@ for(const [path,table] of [["users","simulation_users"],["requests","simulation_
   });
 }
 const verification=require('./verificationService');
+const reports=require('./reportService');
+const render=require('./reportRender');
+router.post('/comparisons',async(req,res)=>res.json({comparison:await reports.compare(req.body?.selections)}));
+router.post('/reports',async(req,res)=>res.status(201).json({report:await reports.create(req.body?.selections)}));
+router.post('/runs/:id/reports',async(req,res)=>res.status(201).json({report:await reports.create([{run_id:req.params.id,verification_id:req.body?.verification_id}])}));
+router.get('/runs/:id/reports',async(req,res)=>{
+  if(!await service.getRun(req.params.id))return res.status(404).json({error:'Run not found'});
+  res.json({items:(await pool.query('SELECT id,created_at FROM simulation_reports WHERE $1::uuid=ANY(run_ids) ORDER BY created_at DESC,id DESC LIMIT 50',[req.params.id])).rows});
+});
+router.get('/reports/:reportId',async(req,res)=>res.json({report:await reports.get(req.params.reportId)}));
+router.get('/reports/:reportId/download',async(req,res)=>{
+  const format=req.query.format||'json';if(!['json','html','pdf'].includes(format))return res.status(400).json({error:'Unsupported report format'});
+  const report=await reports.get(req.params.reportId);
+  res.set('X-Content-Type-Options','nosniff');
+  res.set('Content-Disposition',`attachment; filename="seatlab-${report.id}.${format}"`);
+  if(format==='json')return res.type('application/json').send(JSON.stringify(report.document,null,2));
+  if(format==='html'){res.set('Content-Security-Policy',"sandbox; default-src 'none'; style-src 'unsafe-inline'");return res.type('html').send(render.html(report.document));}
+  return res.type('application/pdf').send(await render.pdf(report.document));
+});
 const dashboard=require('./dashboardQueries');
 router.get('/overview',async(req,res)=>res.json(await dashboard.overview()));
 router.get('/scenarios',async(req,res)=>res.json(await dashboard.scenarios(req.query)));

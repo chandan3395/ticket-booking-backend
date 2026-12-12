@@ -1,8 +1,8 @@
 # Ticket Booking Backend Simulation Platform â€” Implementation Blueprint
 
-Status: foundation, HTTP simulation engine, durable verification, replayable SSE and React dashboard implemented. Updated 11 December 2026.
+Status: foundation, HTTP simulation engine, durable verification, replayable SSE, React dashboard, run comparison and immutable report exports implemented. Updated 12 December 2026.
 
-**Section 21 is the current implementation status and supersedes the earlier remaining-work lists.**
+**Section 22 is the current implementation status and supersedes the earlier remaining-work lists.**
 Section 16 records the earlier foundation delivery. Earlier sections preserve the target architecture
 and original inspection; target features are not completion claims.
 
@@ -1592,3 +1592,94 @@ Final executed results: backend **167/167 tests in 12 suites (21.897s)**; fronte
 in 5 files (2.68s)**; Chromium/PostgreSQL **3/3 flows (15.4s)**. TypeScript/Vite build, frontend lint
 and `git diff --check` passed. No simulation/development schema migration or private configuration
 change was required by this delivery. Browser flows and integration tests use the isolated test DB.
+
+## 22. Comparison, analytics and exports (12 December 2026)
+
+Run comparison now supersedes its earlier unsupported status. `simulation/reportService.js` reads
+terminal runs and selected immutable verification evidence, producing a typed comparison DTO. No
+simulation engine, booking or payment state behavior changed. Existing verified evidence remains
+immutable, and selected verification IDs cannot be associated with another run. Without verification,
+read-only persisted-state snapshots supply metrics while correctness is explicitly unavailable.
+
+### 22.1 Metrics and interpretation
+
+Comparisons accept 2–5 terminal runs and separate configuration differences from observed outcomes.
+They include users/seats/journeys, arrivals, selection, concurrency/retries/payment settings and seed;
+HTTP success/failure, mean/median/P95/P99/max durations, execution duration, peak observed concurrency,
+retries/timeouts; booking counts, fixture allocation and journey success rates, hold conflicts;
+payment counts, delayed schedules, duplicate acknowledgements, late captures, refund obligations and
+webhook failures; and correctness check totals/status. Missing observations are null with reasons.
+
+P99 is withheld below 100 valid duration samples. Latencies exclude incomplete or transport-ambiguous
+requests. Peak concurrency is captured in newly created verification snapshots; older reports are not
+backfilled from later mutable run counters. Seat allocation and observed-journey success have distinct,
+explicit denominators. Delayed outcomes count persisted scheduling evidence, not assumed latency.
+Late captures require recorded deadlines/cancellation and capture timestamps. Failure categories may
+overlap and distinguish HTTP requests from payments. Partial runs and differing verifier versions or
+configurations are flagged. Charts do not attribute causation or imply controlled benchmarks.
+
+### 22.2 Durable reports and safe rendering
+
+Migration `1792900000000_export-reports.js` adds `simulation_reports`, with UUID, creation timestamp,
+source run UUID array and a JSON document constrained to 1 MB. A GIN run-ID index supports association
+lookup; an immutable trigger rejects updates/deletes. Exports are standalone archival snapshots,
+deliberately without cascading foreign keys into application data. Source UUIDs are validated by the
+service before insertion. Existing rows, migrations and application tables are preserved.
+
+Individual and comparison documents pin selected verification IDs and retain their evidence after
+later verification. Unverified preview and generation are separate reads; the saved export freezes
+the generation-time observation. Comparison does not implicitly create a verification verdict.
+
+JSON, escaped HTML and PDF downloads render the saved document. `simulation/reportRender.js` emits
+HTML with sandbox CSP/no scripts and invokes `scripts/render-report.py` for PDF. The renderer uses
+ReportLab, not browser printing, external services or another infrastructure component. Python is an
+additional local runtime dependency documented in `requirements-reports.txt`. It accepts bounded JSON
+stdin, never a URL/template/path from the request. PDF work is limited to two processes, 15 seconds and
+10 MB output. There is no background queue, scheduler or report artifact directory exposed by API.
+
+The DTO excludes raw signatures, credentials, emails, idempotency keys and internal database paths.
+Known configured secret values are scrubbed even from user-entered fields. HTML escapes all dynamic
+values. Every route retains existing simulation auth, CSRF and environment restrictions. All authorized
+local operators can access reports; no new per-user ownership or public sharing model is claimed.
+
+### 22.3 Dashboard
+
+Run History adds selection across pages (maximum five), scenario-name search, execution-status filter
+and deterministic sorting. Existing correctness badges and re-run actions remain. The comparison view
+shows configuration/outcome tables, timestamped provenance, missing-data explanations and seven
+SVG visualizations: booking success, request latency, concurrency versus bookings, payment distribution,
+failure categories, retries and correctness totals. Charts use only the returned persisted metrics and
+show units/sample counts; tables provide exact values.
+
+Results & Analysis adds preview and JSON/HTML/PDF export actions pinned to its selected historical
+verification attempt. Saved reports have stable URLs and a detailed evidence/limitations view, and
+the latest 50 associated exports can be reopened. Existing historical verification selection remains.
+No frontend chart dependency or frontend-only metric generator was introduced.
+
+### 22.4 Validation and limitations
+
+PostgreSQL/HTTP tests exercise compatible/different configurations, unverified and missing metrics,
+historical immutability, JSON/HTML/PDF generation, redaction/XSS escaping, auth/production restrictions,
+cross-run verification ownership, selection limits and filtering. Frontend tests cover selection,
+comparison/configuration rows, chart data and sample labels, preview/export actions and errors. A fourth
+Chromium flow selects real runs, opens comparison/preview and downloads all three formats.
+
+Generated single-run and comparison PDFs are rendered and visually inspected, not merely checked for
+a PDF header. Layout uses repeating table headers, page numbers and reserved space before headings.
+Exact final test counts and timings are recorded in README.
+
+Final validation on 12 December 2026: backend **175 tests / 13 suites passed** (41.943 s);
+frontend **34 tests / 6 files passed** (26.19 s); Chromium/PostgreSQL **4 flows passed**
+(24.0 s). Frontend TypeScript/Vite build and ESLint passed. The generated five-page individual
+and eight-page comparison PDFs were rendered and visually inspected across all pages.
+
+Limits: five runs/document; latest 100 important timeline events (20 in PDF); 10 evidence items/check;
+PDF fields capped at 1500 characters and unsupported font glyphs represented by Unicode escapes.
+JSON/HTML preserve Unicode. No regression significance testing, causal analysis, full-trace export,
+automatic report retention/deletion or resumable export jobs are implemented. Older snapshot omissions
+stay unavailable. Saved PDF content is stable but PDF file metadata can vary between renderings.
+
+The migration is applied to ticket_booking_test. Applying it through `npm run migrate:simulation`
+was blocked by missing PGHOST/PGDATABASE/PGUSER in the local .env.simulation configuration. Private
+environment files were not changed. Configure that file and run the migration before local simulation
+report use. Ordinary development data was not migrated.

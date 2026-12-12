@@ -663,8 +663,8 @@ database enforces one active run. Screenshots are written to ignored `frontend/t
 
 ### Unsupported controls and limits
 
-Advanced payment and webhook experiments are now supported as described below. Existing-event reuse,
-seat-subset constraints and run comparison are unsupported. There is no standalone recovery UI,
+Advanced payment/webhook experiments and run comparison are supported as described below. Existing-event reuse
+and seat-subset constraints remain unsupported. There is no standalone recovery UI,
 refund action, public account system or scenario editing in place; cloning creates a new record.
 Live data is provisional and can become stale during a connection failure; errors/reconnection
 state remain visible. Historical findings and correctness come from reports, not UI assumptions.
@@ -776,3 +776,85 @@ Advanced experiment validation (11 December 2026):
 This adds 19 backend experiment tests, four frontend tests and one browser flow. The backend suite
 also retains the original 148 tests. Test helpers clean only their recorded test-database fixtures;
 do not run browser and backend suites concurrently against the shared test database.
+
+## Run comparison, analytics and exported reports
+
+Run History now supports scenario-name search, execution-status filtering and sorting. Select **2–5
+terminal runs** and choose **Compare selected**. Completed, stopped, failed and interrupted runs can
+be inspected together; partial execution and configuration differences are flagged explicitly.
+Comparison separates configuration from outcomes and never claims that correlation establishes cause.
+
+The comparison includes request counts/latency/timeouts/retries, observed concurrency and duration,
+booking/seat outcomes, payment/fault outcomes and correctness totals. Seven SVG charts show booking
+success, request latency, concurrency versus bookings, payment distribution, failure categories,
+retries and verification. All values come from persisted evidence. Missing values say **Unavailable**.
+P99 requires at least 100 complete non-ambiguous response samples. Booking success uses observed
+journeys as denominator; seat allocation uses persisted fixture seats. Labels explain units/sample sizes.
+
+Results & Analysis and comparison pages offer **Create report preview**, **Export JSON**, **Export HTML**
+and **Export PDF**. The selected verification attempt is pinned; exports do not replace it or change
+completed runs. **Open saved report** shows an immutable preview with full configuration, comparisons,
+findings, bounded timeline, missing-data explanations and download links. Existing exports can be
+reopened from a run's results page (latest 50 shown). If no verification exists, metrics are read from
+persisted state and correctness is unavailable; creating an export freezes that observation.
+
+Install the local PDF dependency and apply the new migration before using report storage:
+
+```powershell
+python -m pip install -r requirements-reports.txt
+npm run migrate:test
+npm run migrate:simulation
+npm --prefix frontend run build
+```
+
+PDF generation requires Python with ReportLab (`requirements-reports.txt` pins the tested version).
+Optionally set backend `REPORT_PYTHON` to the Python executable. JSON/HTML do not require Python.
+No Python server, external renderer or browser download is required by report generation.
+
+Migration `1792900000000_export-reports.js` adds the immutable `simulation_reports` table and a run-ID
+index. No historical migration or completed run is modified. The migration has been applied to the
+test database. The local simulation migration attempt was blocked because `.env.simulation` lacks
+PGHOST, PGDATABASE and PGUSER; configure those privately and rerun `npm run migrate:simulation`.
+Keep PGDATABASE set to `ticket_booking_simulation`. No private configuration was changed automatically.
+
+API summary (existing operator session/CSRF or CLI control-token authentication):
+
+| Action | Endpoint |
+| --- | --- |
+| Compare | `POST /simulation/comparisons` with `{selections:[{run_id,verification_id?},...]}` |
+| Generate comparison/individual report | `POST /simulation/reports` with the same selections (1–5) |
+| Generate one run report | `POST /simulation/runs/:id/reports` with `{verification_id?}` |
+| Retrieve immutable report | `GET /simulation/reports/:reportId` |
+| Download | `GET /simulation/reports/:reportId/download?format=json`, `html` or `pdf` |
+| Reopen associated reports | `GET /simulation/runs/:id/reports` |
+
+See [API contracts](docs/FRONTEND_API_CONTRACTS.md) for response DTOs and metric definitions, and
+[blueprint section 22](docs/SIMULATION_PLATFORM_BLUEPRINT.md) for architecture and validation scope.
+
+Report generation is bounded: five runs, 20 MB source evidence/run, a 1 MB saved document, latest 100
+important timeline records and ten evidence items/check. PDF contains the latest 20 timeline records/run
+and caps fields at 1500 characters; JSON/HTML retain the larger bounded view. PDF uses Latin-1 fonts;
+other characters are shown as explicit Unicode escapes. PDF rendering permits two concurrent processes,
+with a 15-second timeout and 10 MB output limit. A busy renderer returns 429; an unavailable renderer
+returns 503. Full source evidence remains in the original verification API.
+
+Exports omit sensitive fields and redact configured secrets, escape HTML and fetch no external assets.
+Access follows the existing trusted local operator model, not per-user tenancy or public sharing.
+Historical peak concurrency may be unavailable because older snapshots did not record it. Unverified
+previews and later exports are separate reads; saved documents never refresh. There is no statistical
+significance analysis, causal inference, full-trace export, retention UI or automatic report deletion.
+
+Validation for this delivery (12 December 2026):
+
+| Command/check | Result |
+| --- | --- |
+| `npm test` | 175 tests passed, 13 suites; 41.943 s |
+| `npm --prefix frontend test -- --run` | 34 tests passed, 6 files; 26.19 s |
+| `npm --prefix frontend run test:browser` | 4 Chromium/PostgreSQL flows passed; 24.0 s |
+| `npm --prefix frontend run build` | TypeScript and Vite build passed |
+| `npm --prefix frontend run lint` | ESLint passed |
+| PDF visual inspection | All pages inspected: individual 5 pages, comparison 8 pages |
+
+The browser export flow generated and downloaded JSON, HTML and PDF from the authenticated API.
+Tests used PostgreSQL application state and actual HTTP simulation execution. PDF inspection used
+rendered pages, including table continuation, escaped input, evidence and event timeline layout.

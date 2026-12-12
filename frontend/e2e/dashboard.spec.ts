@@ -80,3 +80,20 @@ test('real browser: configure delayed duplicate webhook retries and inspect pers
   await expect(page.locator('.verdict-strip')).toContainText('VERIFIED');await expect(page.getByRole('heading',{name:'Payment experiments',exact:true})).toBeVisible();
   await expect(page.getByText('duplicate acknowledgements',{exact:true})).toBeVisible();
 });
+
+test('real browser: select runs, compare charts, preview and download JSON HTML PDF',async({page})=>{
+  await page.goto('/');await page.getByLabel('Operator password').fill('frontend-test-operator-password');await page.getByRole('button',{name:'Sign in to SeatLab'}).click();
+  await page.getByRole('link',{name:'Run history',exact:true}).click();await page.getByLabel('Run status filter').selectOption('COMPLETED');
+  await page.getByRole('checkbox').nth(0).check();await page.getByRole('checkbox').nth(1).check();await page.getByRole('button',{name:/Compare selected/}).click();
+  await expect(page.getByRole('heading',{name:'Compare runs',exact:true})).toBeVisible();await expect(page.getByRole('img',{name:/Request latency/})).toBeVisible();await expect(page.getByRole('heading',{name:'Configuration differences',exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'Create report preview'}).click();await page.getByRole('link',{name:'Open saved report'}).click();await expect(page.getByRole('heading',{name:'Saved report',exact:true})).toBeVisible();
+  for(const format of ['JSON','HTML','PDF']){
+    const download=page.waitForEvent('download');await page.getByRole('button',{name:`Export ${format}`}).click();const file=await download;expect(file.suggestedFilename()).toMatch(new RegExp(`\\.${format.toLowerCase()}$`));expect(await file.failure()).toBeNull();
+  }
+  await page.screenshot({path:'test-results/comparison.png',fullPage:true});
+  await page.setViewportSize({width:390,height:844});
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+  await page.context().clearCookies();
+  await page.getByRole('button',{name:'Export JSON'}).click();
+  await expect(page.getByRole('heading',{name:'Open your workspace'})).toBeVisible();
+});

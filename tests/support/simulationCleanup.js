@@ -2,6 +2,9 @@ const pool=require('../../db');
 async function cleanup(runs,scenarios){
   if(pool.runtime.database!=='ticket_booking_test')throw new Error('Test fixture cleanup requires ticket_booking_test');
   const client=await pool.connect();try{await client.query('BEGIN');await client.query('ALTER TABLE simulation_verifications DISABLE TRIGGER immutable_verification_report');
+    await client.query('ALTER TABLE simulation_reports DISABLE TRIGGER immutable_export_report');
+    await client.query('DELETE FROM simulation_reports WHERE run_ids && $1::uuid[]',[runs]);
+    await client.query('ALTER TABLE simulation_reports ENABLE TRIGGER immutable_export_report');
     for(const id of runs){
       await client.query('DELETE FROM simulation_verifications WHERE run_id=$1',[id]);
       await client.query(`DELETE FROM payment_webhook_events WHERE payment_id IN (SELECT p.id FROM payments p JOIN bookings b ON b.id=p.booking_id JOIN seats s ON s.id=b.seat_id JOIN events e ON e.id=s.event_id WHERE e.simulation_run_id=$1)`,[id]);

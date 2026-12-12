@@ -9,8 +9,15 @@ async function readSnapshot(runId) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-    const query = async sql => (await client.query(sql,[runId])).rows;
-    const [run] = await query(`SELECT id,status,engine_started_at,engine_finished_at,
+    await client.query("SET LOCAL statement_timeout='10000ms'");
+    let bytes=0;
+    const query = async sql => {
+      const rows=(await client.query(`${sql} LIMIT 100001`,[runId])).rows;
+      bytes+=Buffer.byteLength(JSON.stringify(rows));
+      if(rows.length>100000||bytes>20000000)throw Object.assign(new Error('Verification evidence exceeds the bounded snapshot limit'),{status:413});
+      return rows;
+    };
+    const [run] = await query(`SELECT id,status,engine_started_at,engine_finished_at,peak_concurrency,
       config_snapshot,execution_config FROM simulation_runs WHERE id=$1`);
     if (!run) { await client.query('COMMIT'); return null; }
     if (!['COMPLETED','INTERRUPTED','STOPPED','FAILED'].includes(run.status)) {

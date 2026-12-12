@@ -9,8 +9,8 @@ router.post("/:seatId/hold", async (req, res) => {
 
   if (
     !Number.isSafeInteger(seatId) ||
-    seatId < 1 ||
-    typeof user_email !== "string" ||
+    seatId < 1 || seatId > 2147483647 ||
+    typeof user_email !== "string" || user_email.length > 255 ||
     !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(user_email)
   ) {
     return res.status(400).json({
