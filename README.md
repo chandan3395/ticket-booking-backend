@@ -1,5 +1,20 @@
 # Ticket Booking Backend Simulation Platform
 
+Final audit (12 December 2026): **180 backend tests, 37 frontend tests and four
+Chromium/PostgreSQL flows passed**; frontend build and lint passed. All 14 migrations
+are applied to development, test and simulation databases. See
+[FINAL_PROJECT_AUDIT.md](docs/FINAL_PROJECT_AUDIT.md) for the architecture, complete API
+and page inventory, exact PowerShell startup, migration/rollback evidence, three
+demonstrations and remaining limitations. Backend dependency audit still reports
+19 moderate advisories (zero high/critical); frontend reports zero.
+
+For existing private PostgreSQL configuration, `node scripts/setup-simulation.js`
+fills missing simulation settings safely, verifies the dedicated database and generates
+separate local secrets. Then run `npm run migrate:simulation`,
+`npm --prefix frontend run build` and `npm run start:simulation`.
+Open `http://127.0.0.1:3001`; read the operator password privately from `.env.simulation`.
+Never overwrite an existing environment file with an example.
+
 Node.js, Express, PostgreSQL, and Jest backend demonstrating concurrent seat holds,
 transactional booking transitions, idempotent payments, and verified payment events.
 Payments use a local mock provider. No external gateway requests or money transfers occur.
@@ -53,7 +68,7 @@ The `replace_me` entries in the templates must be replaced before use.
 
 - `POST /events`: create seats and an event with `name`, `venue`, `starts_at`, `capacity`,
   and optional `price_paise`.
-- `GET /events`: list events and prices.
+- `GET /events?limit=100&afterId=0`: list events and prices (maximum 500/page); follow `nextCursor`.
 - `POST /seats/:seatId/hold`: hold a seat with `{ "user_email": "person@example.com" }`.
 - `GET /bookings/:bookingId`: retrieve a booking.
 - `POST /bookings/:bookingId/cancel`: cancel a pending booking and release its seat.
@@ -813,9 +828,9 @@ No Python server, external renderer or browser download is required by report ge
 
 Migration `1792900000000_export-reports.js` adds the immutable `simulation_reports` table and a run-ID
 index. No historical migration or completed run is modified. The migration has been applied to the
-test database. The local simulation migration attempt was blocked because `.env.simulation` lacks
-PGHOST, PGDATABASE and PGUSER; configure those privately and rerun `npm run migrate:simulation`.
-Keep PGDATABASE set to `ticket_booking_simulation`. No private configuration was changed automatically.
+test database. The final audit resolved the missing private simulation PostgreSQL settings,
+applied this migration to simulation and development, and verified all three databases are current.
+Keep PGDATABASE set to `ticket_booking_simulation` for simulation. No credentials were committed.
 
 API summary (existing operator session/CSRF or CLI control-token authentication):
 
@@ -844,7 +859,7 @@ Historical peak concurrency may be unavailable because older snapshots did not r
 previews and later exports are separate reads; saved documents never refresh. There is no statistical
 significance analysis, causal inference, full-trace export, retention UI or automatic report deletion.
 
-Validation for this delivery (12 December 2026):
+Historical comparison-feature validation (superseded by the final audit linked above):
 
 | Command/check | Result |
 | --- | --- |

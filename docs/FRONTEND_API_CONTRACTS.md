@@ -1,7 +1,8 @@
 # Frontend API inventory
 
-Inventory before frontend implementation, 11 December 2026. Implemented contracts in blueprint
-sections 16–19 supersede illustrative endpoints in section 9.
+Current inventory, audited 12 December 2026. Implemented contracts in blueprint
+sections 16–23 supersede illustrative endpoints in section 9. The complete route inventory
+and authentication boundaries are also in [FINAL_PROJECT_AUDIT.md](FINAL_PROJECT_AUDIT.md).
 
 | Existing API | Response / use |
 | --- | --- |
@@ -26,8 +27,7 @@ sections 16–19 supersede illustrative endpoints in section 9.
 | POST /payments/bookings/:id/payments; GET /payments/:id | Idempotent payment initiation/state |
 | POST /payments/:id/simulate; /payments/webhooks/mock | Internal provider token/HMAC; never exposed to browser |
 
-Existing APIs have no scenario/run collection lists, dashboard aggregates, browser sessions,
-scenario descriptions/categories, or operator-authorized live seat/payment reads. Minimum additions:
+Implemented frontend integration includes:
 
 - Session login/read/logout, HttpOnly SameSite cookie, trusted Origin and CSRF enforcement.
   Session-created run capabilities stay in server memory; CLI token contracts remain unchanged.
@@ -36,10 +36,16 @@ scenario descriptions/categories, or operator-authorized live seat/payment reads
   request/retry counts and latest observed activity. Add persisted payment counts to progress.
 - Same-origin `/api` mount for browser traffic; Vite dev proxy and built frontend served by Express.
 
-Unsupported: probabilistic outcomes, provider delays/timeouts, scripted delayed/duplicate/late
-notifications, invalid signatures, seat constraint subsets, existing cross-run fixture reuse,
-and comparison API. UI must label these unavailable. SUCCESS/FAILURE and payment enablement are
-the only executable payment choices. Requests/user means booking journeys, not raw HTTP calls.
+Payment fault experiments and comparisons are implemented as detailed below. Seat constraint
+subsets and existing cross-run fixture reuse remain unsupported. Requests/user means booking
+journeys, not raw HTTP calls. Unsupported choices must not appear executable.
+
+Final audit contract changes: `GET /events` accepts `limit` (default 100, maximum 500) and
+`afterId` (default 0), returning `{status,count,events,nextCursor}`. `count` is the page count;
+use `afterId=nextCursor` until null. Invalid pagination returns 400. Holds reject oversized
+integer IDs and emails over 255 characters with 400. Verification returns 413 when evidence
+exceeds 100,000 rows per collection or 20 MB serialized total; no partial report is stored.
+New verifier version 3 leaves P99 unavailable below 100 samples; historical reports are unchanged.
 
 Typed runtime-consumer contracts live in `frontend/src/api/contracts.ts`. No frontend response
 substitutes or sample metrics are permitted. Empty collections and unavailable backend remain visible.

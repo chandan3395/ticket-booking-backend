@@ -2,7 +2,7 @@
 
 Status: foundation, HTTP simulation engine, durable verification, replayable SSE, React dashboard, run comparison and immutable report exports implemented. Updated 12 December 2026.
 
-**Section 22 is the current implementation status and supersedes the earlier remaining-work lists.**
+**Section 23 is the current audited status and supersedes the earlier remaining-work lists.**
 Section 16 records the earlier foundation delivery. Earlier sections preserve the target architecture
 and original inspection; target features are not completion claims.
 
@@ -1679,7 +1679,37 @@ JSON/HTML preserve Unicode. No regression significance testing, causal analysis,
 automatic report retention/deletion or resumable export jobs are implemented. Older snapshot omissions
 stay unavailable. Saved PDF content is stable but PDF file metadata can vary between renderings.
 
-The migration is applied to ticket_booking_test. Applying it through `npm run migrate:simulation`
-was blocked by missing PGHOST/PGDATABASE/PGUSER in the local .env.simulation configuration. Private
-environment files were not changed. Configure that file and run the migration before local simulation
-report use. Ordinary development data was not migrated.
+The initial simulation migration attempt was blocked by missing private PostgreSQL settings.
+Section 23 records its resolution; this is no longer an outstanding migration failure.
+
+## 23. Final comprehensive audit — 12 December 2026
+
+See [FINAL_PROJECT_AUDIT.md](FINAL_PROJECT_AUDIT.md) for inventories, security findings, startup,
+validation evidence and manual actions. The modular monolith, HTTP engine, committed event source,
+dedicated database and immutable historical reports remain the architectural foundation.
+
+Corrections: removed unused payment-bypassing confirmation helpers; validated hold input against
+schema bounds; bounded event listing with a cursor; suppressed SSE replay duplicates across refreshes;
+handled non-JSON proxy responses and expired report-download sessions; wrapped mobile report actions;
+bounded verifier evidence and gated P99 at 100 samples in verifier version 3. Historical verification
+attempts are unchanged. No new audit migration or historical migration edit was needed.
+
+Private simulation configuration now uses verified existing PostgreSQL settings and independent
+generated secrets. Development, test and simulation each have all 14 migrations. Three disposable
+clean schemas each passed 14 up migrations and ten empty-database rollback/reapply checks, with four
+explicit evidence-preserving downgrade refusals. Existing data was not reset. Runtime database
+identity guards were checked separately from disposable schema tests.
+
+Final validation: **180 backend tests / 13 suites** (27.219 s), **37 frontend tests / 6 files**
+(2.41 s), **four Chromium/PostgreSQL flows** (19.5 s). Build, lint, native startup, syntax and
+migration checks passed. All five individual-report and eight comparison-report PDF pages were
+rendered and inspected. Report archives preserve observations; metrics do not imply causation.
+
+Compatible dependency updates removed observed high/critical advisories; **19 moderate backend
+advisories remain**, frontend zero. A separately tested dependency upgrade and least-privileged
+PostgreSQL role are recommended. This remains a shared trusted-operator local installation.
+
+Remaining limits: process-local scheduling without automatic user-program resumption; explicit
+ambiguous-payment recovery and refund review; timed-out HTTP work can continue in SQL; no universal
+application lock timeout; evidence byte bounds checked after fetch; no extreme-scale benchmark,
+retention UI, recovery UI or cross-browser certification. Seeded choices do not determine race winners.

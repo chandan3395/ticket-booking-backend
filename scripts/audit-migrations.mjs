@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import dotenv from 'dotenv';
 import pg from 'pg';
 import {runner} from 'node-pg-migrate';
+if (process.env.NODE_ENV === 'production') throw new Error('Migration audit is for local disposable databases only');
 const credentials = dotenv.parse(fs.readFileSync('.env'));
 const connection = {host:credentials.PGHOST,port:Number(credentials.PGPORT||5432),user:credentials.PGUSER,password:credentials.PGPASSWORD,connectionTimeoutMillis:3000};
 const admin = new pg.Client({...connection,database:'postgres'});
@@ -26,7 +27,10 @@ try {
         await migrate('up');
         if(blocked.some(prefix=>file.startsWith(prefix))) {
           let refused=false;
-          try {await migrate('down');} catch {refused=true;await client.query('ROLLBACK');}
+          try {await migrate('down');} catch (error) {
+            if (!/Engine traces are evidence|Archive verification evidence|Durable stream cursors|Archive exported evidence/.test(error.message)) throw error;
+            refused=true;await client.query('ROLLBACK');
+          }
           if(!refused)throw new Error('Evidence-preserving downgrade unexpectedly succeeded');
           steps.push({migration:file,up:'PASS',down:'EXPECTED_REFUSAL'});
         } else {
