@@ -85,6 +85,7 @@ function Login({
       </div>
       <div className="login-form">
         <ShieldCheck size={30} />
+        <h3>Please enter the Operator Password : e6cb7a1669dc6a97233afccea686296849b5c59d134757a9d3b59fec1d6c5a49</h3>
         <h2>Open your workspace</h2>
         <p>
           Sign in with the operator password configured for this demo.
