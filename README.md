@@ -1,5 +1,8 @@
 # Ticket Booking Backend Simulation Platform
 
+Repository layout and current commands are documented in [Repository structure](docs/architecture/REPOSITORY_STRUCTURE.md).
+The audit results below describe the earlier application audit.
+
 Final audit (12 December 2026): **180 backend tests, 37 frontend tests and four
 Chromium/PostgreSQL flows passed**; frontend build and lint passed. All 14 migrations
 are applied to development, test and simulation databases. See
@@ -8,7 +11,7 @@ and page inventory, exact PowerShell startup, migration/rollback evidence, three
 demonstrations and remaining limitations. Backend dependency audit still reports
 19 moderate advisories (zero high/critical); frontend reports zero.
 
-For existing private PostgreSQL configuration, `node scripts/setup-simulation.js`
+For existing private PostgreSQL configuration, `node backend/scripts/setup-simulation.js`
 fills missing simulation settings safely, verifies the dedicated database and generates
 separate local secrets. Then run `npm run migrate:simulation`,
 `npm --prefix frontend run build` and `npm run start:simulation`.
@@ -25,7 +28,7 @@ persisted seat state, replayable SSE and immutable verification reports.
 
 ## Setup (Windows PowerShell)
 
-Install dependencies with `npm install`. Copy `.env.example` to `.env` and
+Install dependencies with `npm ci`, `npm --prefix backend ci` and `npm --prefix frontend ci`. Copy `.env.example` to `.env` and
 `.env.test.example` to `.env.test`; supply local PostgreSQL credentials privately.
 Create the databases `ticket_booking` and `ticket_booking_test` first.
 Never point tests at the development database: integration tests insert and delete fixtures.
@@ -126,7 +129,7 @@ there is no background event scheduler in this task.
 
 Failure events use `payment.failed` and may include `payment.error_description`.
 The hex `x-mock-signature` is HMAC-SHA256 over the **exact JSON bytes**, including the event
-ID, using `MOCK_PAYMENT_WEBHOOK_SECRET`. `services/mockPaymentProvider.js` exports
+ID, using `MOCK_PAYMENT_WEBHOOK_SECRET`. `backend/src/services/mockPaymentProvider.js` exports
 `createOutcomeEvent({ order: { id, amount, currency }, outcome, secret })`, returning
 `event`, `rawBody`, and `signature`; external test drivers can send those bytes unchanged
 with `Content-Type: application/json`. Replaying the same bytes demonstrates duplicate
@@ -153,7 +156,7 @@ confirmation. Transactions lock seat, booking, then payment. Unique idempotency 
 provider references, event IDs, and the active-attempt partial index remain in force.
 Event deduplication and state transitions commit in the same transaction.
 
-`index.js` starts the expiration worker; importing `server.js` in tests does not start it.
+`backend/src/index.js` starts the expiration worker; importing `backend/src/server.js` in tests does not start it.
 `npm run payments:refund-queue` lists payments requiring review. It issues no refund.
 
 ## Simulation foundation
@@ -267,7 +270,7 @@ HTTP requests. Users execute journeys sequentially. Configuration supports:
 - Up to 1,000 users, 100 journeys/user, 100 concurrent client requests, 10 conflict retries,
   and 10,000 estimated/runtime HTTP calls per run. Unsupported keys and oversized configs return 422.
 - Request timeout 10–30,000 ms; execution duration 50–600,000 ms; drain 0–120,000 ms.
-  Defaults and other bounds are defined in `simulation/scenarioSchema.js` and the blueprint.
+  Defaults and other bounds are defined in `backend/src/simulation/scenarioSchema.js` and the blueprint.
 - `payment.enabled=false` exercises holds without payments. Outcomes remain only SUCCESS/FAILURE.
   `releasePendingHolds=true` explicitly cancels remaining pending bookings through HTTP during
   normal journeys, useful for failed/no-payment scenarios. It never silently cancels during stop.
@@ -559,6 +562,7 @@ Install from the repository root:
 
 ```powershell
 npm ci
+npm --prefix backend ci
 npm --prefix frontend ci
 if (!(Test-Path .env.simulation)) { Copy-Item .env.simulation.example .env.simulation }
 if (!(Test-Path frontend/.env.local)) { Copy-Item frontend/.env.example frontend/.env.local }
@@ -816,13 +820,13 @@ persisted state and correctness is unavailable; creating an export freezes that 
 Install the local PDF dependency and apply the new migration before using report storage:
 
 ```powershell
-python -m pip install -r requirements-reports.txt
+python -m pip install -r backend/requirements-reports.txt
 npm run migrate:test
 npm run migrate:simulation
 npm --prefix frontend run build
 ```
 
-PDF generation requires Python with ReportLab (`requirements-reports.txt` pins the tested version).
+PDF generation requires Python with ReportLab (`backend/requirements-reports.txt` pins the tested version).
 Optionally set backend `REPORT_PYTHON` to the Python executable. JSON/HTML do not require Python.
 No Python server, external renderer or browser download is required by report generation.
 

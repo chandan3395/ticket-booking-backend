@@ -1,38 +1,23 @@
 {
-  "name": "ticket-booking-backend",
+  "name": "ticket-booking-platform",
   "version": "1.0.0",
-  "description": "Concurrency-safe ticket booking backend with PostgreSQL and controlled mock payments",
-  "main": "index.js",
+  "private": true,
   "scripts": {
-    "start": "node index.js",
-    "dev": "nodemon index.js",
-    "test": "jest --runInBand",
-    "migrate": "node-pg-migrate up",
-    "migrate:down": "node-pg-migrate down",
-    "migrate:dev": "node scripts/migrate.mjs up",
-    "migrate:test": "node scripts/migrate.mjs up --test",
-    "payments:refund-queue": "node scripts/list-refund-required.js",
-    "start:simulation": "node scripts/start-simulation.js",
-    "migrate:simulation": "node scripts/migrate.mjs up --simulation",
-    "payments:recover": "node scripts/recover-payment.js"
-  },
-  "keywords": [
-    "ticket-booking",
-    "postgresql",
-    "concurrency",
-    "simulation"
-  ],
-  "license": "ISC",
-  "type": "commonjs",
-  "dependencies": {
-    "dotenv": "^18.0.7",
-    "express": "^5.3.0",
-    "node-pg-migrate": "^9.0.0",
-    "pg": "^8.23.1"
-  },
-  "devDependencies": {
-    "jest": "^30.5.2",
-    "nodemon": "^3.1.14",
-    "supertest": "^7.3.1"
+    "start": "npm --prefix backend run start --",
+    "dev": "npm --prefix backend run dev --",
+    "test": "npm --prefix backend run test --",
+    "migrate": "npm --prefix backend run migrate --",
+    "migrate:down": "npm --prefix backend run migrate:down --",
+    "migrate:dev": "npm --prefix backend run migrate:dev --",
+    "migrate:test": "npm --prefix backend run migrate:test --",
+    "payments:refund-queue": "npm --prefix backend run payments:refund-queue --",
+    "start:simulation": "npm --prefix backend run start:simulation --",
+    "migrate:simulation": "npm --prefix backend run migrate:simulation --",
+    "payments:recover": "npm --prefix backend run payments:recover --",
+    "frontend:dev": "npm --prefix frontend run dev --",
+    "frontend:build": "npm --prefix frontend run build --",
+    "frontend:lint": "npm --prefix frontend run lint --",
+    "frontend:test": "npm --prefix frontend run test --",
+    "frontend:test:browser": "npm --prefix frontend run test:browser --"
   }
 }

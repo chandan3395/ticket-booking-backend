@@ -1,10 +1,10 @@
 import {test,expect} from '@playwright/test';
 import {createRequire} from 'node:module';
-import path from 'node:path';
-const require=createRequire(import.meta.url),runs:string[]=[],scenarios:string[]=[];
+import {fileURLToPath} from 'node:url';
+const require=createRequire(new URL('../../backend/package.json',import.meta.url)),runs:string[]=[],scenarios:string[]=[];
 test.afterAll(async()=>{
-  require('dotenv').config({path:path.resolve('../.env.test'),override:true,quiet:true});process.env.NODE_ENV='test';process.env.APP_PROFILE='test';
-  await require('../../tests/support/simulationCleanup').cleanup(runs,scenarios);await require('../../db').end();
+  require('dotenv').config({path:fileURLToPath(new URL('../../.env.test',import.meta.url)),override:true,quiet:true});process.env.NODE_ENV='test';process.env.APP_PROFILE='test';
+  await require('./tests/support/simulationCleanup').cleanup(runs,scenarios);await require('./src/db').end();
 });
 test('real browser: sign in, configure, run, investigate, verify and navigate',async({page})=>{
   const failures:string[]=[];page.on('pageerror',error=>failures.push(error.message));

@@ -1,5 +1,10 @@
 # Ticket Booking Backend Simulation Platform â€” Implementation Blueprint
 
+The 29 December 2026 structural refactor moved the backend under `backend/`. See
+[Repository structure](architecture/REPOSITORY_STRUCTURE.md) for current
+installation commands and the move map. Earlier baseline descriptions record
+the project state at the time of each phase.
+
 Status: foundation, HTTP simulation engine, durable verification, replayable SSE, React dashboard, run comparison and immutable report exports implemented. Updated 12 December 2026.
 
 **Section 23 is the current audited status and supersedes the earlier remaining-work lists.**
@@ -18,12 +23,12 @@ committed or deployed to GitHub. No pre-existing blueprint or repository AGENTS.
 
 | Area | Files reviewed |
 | --- | --- |
-| Entry points/configuration | `index.js`, `server.js`, `db.js`, `package.json`, `package-lock.json`, `jest.config.js`, `.gitignore`, `.env.example`, `.env.test.example` |
-| Routes | `routes/events.js`, `routes/holds.js`, `routes/bookings.js`, `routes/payments.js` |
-| Services/worker | `services/bookingService.js`, `services/holdExpirationService.js`, `services/paymentService.js`, `services/mockPaymentProvider.js`, `workers/holdExpirationWorker.js` |
+| Entry points/configuration | `backend/src/index.js`, `backend/src/server.js`, `backend/src/db.js`, `package.json`, `package-lock.json`, `backend/jest.config.js`, `.gitignore`, `.env.example`, `.env.test.example` |
+| Routes | `backend/src/routes/events.js`, `backend/src/routes/holds.js`, `backend/src/routes/bookings.js`, `backend/src/routes/payments.js` |
+| Services/worker | `backend/src/services/bookingService.js`, `backend/src/services/holdExpirationService.js`, `backend/src/services/paymentService.js`, `backend/src/services/mockPaymentProvider.js`, `backend/src/workers/holdExpirationWorker.js` |
 | Migrations | `1791625170632_create-events-and-seats.js`, `1791728011205_create-bookings-table.js`, `1791820000000_add-hold-expiration-indexes.js`, `1791900000000_add-event-pricing-and-payments.js`, `1792000000000_default-mock-payment-provider.js` |
-| Tests | `tests/setup.js`, `tests/health.test.js`, `tests/holds.test.js`, `tests/bookings.test.js`, `tests/bookingService.test.js`, `tests/holdExpirationService.test.js`, `tests/payment.test.js` |
-| Scripts/docs | `scripts/migrate.mjs`, `scripts/list-refund-required.js`, `test-concurrency.ps1`, `README.md`, `README-INTEGRATION.md` |
+| Tests | `backend/tests/setup.js`, `backend/tests/health.test.js`, `backend/tests/holds.test.js`, `backend/tests/bookings.test.js`, `backend/tests/bookingService.test.js`, `backend/tests/holdExpirationService.test.js`, `backend/tests/payment.test.js` |
+| Scripts/docs | `backend/scripts/migrate.mjs`, `backend/scripts/list-refund-required.js`, `backend/scripts/test-concurrency.ps1`, `README.md`, `README-INTEGRATION.md` |
 
 Generated dependencies and private environment values are not design inputs. The lockfile
 root matches the manifest dependencies; no frontend package exists yet.
@@ -38,10 +43,10 @@ or changed during this planning task.
 
 ### 2.1 Application structure
 
-CommonJS Node.js + Express + `pg`, with `node-pg-migrate`. `server.js` builds the application
-and preserves exact raw JSON bytes for webhook verification. `index.js` starts HTTP and
+CommonJS Node.js + Express + `pg`, with `node-pg-migrate`. `backend/src/server.js` builds the application
+and preserves exact raw JSON bytes for webhook verification. `backend/src/index.js` starts HTTP and
 the expiration worker and handles shutdown. Tests import the app without starting workers.
-`db.js` configures a pool of at most 10 connections and a 2-second acquisition timeout.
+`backend/src/db.js` configures a pool of at most 10 connections and a 2-second acquisition timeout.
 Tests use explicit PG environment fields; development may use `DATABASE_URL`.
 
 Event creation and seat holding currently contain transactional SQL in route handlers.
@@ -228,7 +233,7 @@ application data directly. Scoped maintenance deletion is distinct from simulate
    Provider calls remain outside booking transactions and use stable provider request keys.
 7. Add reconciliation as a domain workflow with normal locks and verified events. The simulator
    invokes it through HTTP; it cannot overwrite statuses to satisfy an expected result.
-8. Add explicit start/stop/drain for new workers. Keep importing `server.js` free of background
+8. Add explicit start/stop/drain for new workers. Keep importing `backend/src/server.js` free of background
    timers. Configure bounded request, statement and lock deadlines with clear error classification.
 
 ## 6. Simulation engine and scenario model
@@ -667,11 +672,11 @@ does not include an engine, frontend, SSE publisher or correctness-report verifi
 
 ### 16.1 Database/run boundary and lifecycle
 
-`config/runtime.js` resolves development/test/simulation profiles before pool construction.
+`backend/src/config/runtime.js` resolves development/test/simulation profiles before pool construction.
 Simulation requires exactly `ticket_booking_simulation`, agrees with any DATABASE_URL,
 forbids production and checks actual `current_database()`. Development refuses reserved
-test/simulation databases. `server.js` verifies imported app instances before data access;
-`index.js` verifies before listening. The test-only simulation app factory is restricted to
+test/simulation databases. `backend/src/server.js` verifies imported app instances before data access;
+`backend/src/index.js` verifies before listening. The test-only simulation app factory is restricted to
 NODE_ENV=test and the existing guarded test pool.
 
 The simulation profile uses `.env.simulation`, `start:simulation`, `migrate:simulation`,
@@ -867,12 +872,12 @@ Section 6 remains a future design; the executable contract below is deliberately
 
 | Module | Responsibility |
 | --- | --- |
-| `simulation/scenarioSchema.js` | Strict versioned validation, bounded workload, default resolution |
-| `simulation/engine.js` | Claim existing run, fixed worker pool, real booking/payment journeys, stop and finalization |
-| `simulation/scheduling.js` | Seeded seat/arrival selection and interruptible delays |
-| `simulation/httpClient.js` | Actual loopback fetch, timeouts, capability headers, dispatch/completion recording |
-| `simulation/recorder.js` | Transactional user/request progress and engine observations in the existing outbox |
-| `simulation/runObservation.js` | Read-only persisted pending/confirmed booking, payment and provider-event counts |
+| `backend/src/simulation/scenarioSchema.js` | Strict versioned validation, bounded workload, default resolution |
+| `backend/src/simulation/engine.js` | Claim existing run, fixed worker pool, real booking/payment journeys, stop and finalization |
+| `backend/src/simulation/scheduling.js` | Seeded seat/arrival selection and interruptible delays |
+| `backend/src/simulation/httpClient.js` | Actual loopback fetch, timeouts, capability headers, dispatch/completion recording |
+| `backend/src/simulation/recorder.js` | Transactional user/request progress and engine observations in the existing outbox |
+| `backend/src/simulation/runObservation.js` | Read-only persisted pending/confirmed booking, payment and provider-event counts |
 | Existing `runService.js`, `lifecycle.js`, `routes.js` | Scenario/run ownership, lifecycle, startup interruption, controls and trace reads |
 
 An executor registry tracks active promises inside the application process; it is not persistent
@@ -1032,7 +1037,7 @@ Ordinary development was not migrated or used for simulation fixtures. Existing 
 manual prepare/recovery controls and immediate mock event delivery remain supported. No existing
 hold route/test files were changed. Expiration service changes only integrate closed-run retention.
 
-`tests/engine.test.js` uses actual loopback HTTP against the real application and PostgreSQL.
+`backend/tests/engine.test.js` uses actual loopback HTTP against the real application and PostgreSQL.
 Coverage includes one-seat contention, distinct seats, all seat/arrival strategies, measured
 concurrency bounds, per-user delay, bounded conflict retries, response timeout after a committed
 hold, stop/deadline, in-flight stop, success/failure payments, trace redaction/correlation,
@@ -1072,20 +1077,20 @@ The earlier engine counters and HTTP responses remain observations, not correctn
 
 ### 18.1 Architecture and snapshot consistency
 
-- `simulation/verificationSnapshot.js` opens a REPEATABLE READ, READ ONLY PostgreSQL transaction,
+- `backend/src/simulation/verificationSnapshot.js` opens a REPEATABLE READ, READ ONLY PostgreSQL transaction,
   validates the isolated database/profile and requires a terminal run. It reads scoped seats,
   bookings, payments, selected-attempt guards, capture ledger, provider/webhook evidence,
   users, requests and committed history from one consistent MVCC snapshot.
-- `simulation/verificationRules.js` evaluates that snapshot without database access or mutation.
+- `backend/src/simulation/verificationRules.js` evaluates that snapshot without database access or mutation.
   Rules return stable IDs, names, status, explanation, relevant IDs, supporting violations and
   verification timestamp. The complete redacted snapshot is stored alongside the checks so
   historical PASS and FAIL findings remain inspectable.
-- `simulation/verificationService.js` computes result metrics from actual rows and inserts a
+- `backend/src/simulation/verificationService.js` computes result metrics from actual rows and inserts a
   new immutable report with UUID, verifier version, snapshot timestamp and creation timestamp.
   Snapshot reading and report insertion use separate transactions: the application read
   transaction cannot write. A recovery concurrent with verification cannot change the archived
   snapshot; a later attempt observes the newer state.
-- `simulation/routes.js` exposes protected creation/list/detail/filter APIs. There is no
+- `backend/src/simulation/routes.js` exposes protected creation/list/detail/filter APIs. There is no
   verification worker, background verification or parallel run-management system.
 
 Only report rows are written. No application, provider, outbox, trace or run rows are repaired,
@@ -1192,7 +1197,7 @@ The migration was applied to both `ticket_booking_test` and `ticket_booking_simu
 existing PostgreSQL instance. Ordinary development data was not migrated or used. Functional
 verification tests run against the dedicated test database and actual loopback application HTTP.
 
-`tests/verification.test.js` adds 21 integration tests for valid runs, schema-enforced rejection
+`backend/tests/verification.test.js` adds 21 integration tests for valid runs, schema-enforced rejection
 of double confirmation, invalid seat/booking combinations, payment amount mismatch, missing or
 failed payment confirmation, false user summaries, interrupted success, cross-run references,
 repeat immutable evidence, unchanged application/trace snapshots, investigation/auth APIs,
@@ -1240,7 +1245,7 @@ and their run ownership are immutable. The migration also adds an AFTER INSERT r
 recording VERIFICATION_COMPLETED and FAIL/WARNING VERIFICATION_FINDING references in the outbox.
 No historical migration is rewritten. Downgrade refuses to invalidate durable replay identities.
 
-`simulation/eventPublication.js` serializes short publication transactions per run with a
+`backend/src/simulation/eventPublication.js` serializes short publication transactions per run with a
 transaction-scoped advisory lock and counter lock. It reads at most 200 committed unpublished
 rows, ordered by insertion ID within that visible batch, assigns contiguous positions and commits.
 Statement/lock timeouts bound publication database work. It never assumes that all smaller
@@ -1266,7 +1271,7 @@ and requests proxy buffering be disabled with `X-Accel-Buffering: no`. A missing
 404; connection capacity returns 429; shutdown admission returns 503.
 
 The first frame is `event: RUN_SNAPSHOT`, without an ID, plus `retry: 2000`. It is a current
-database observation, not a fabricated domain event. `simulation/runProgress.js` uses one SQL
+database observation, not a fabricated domain event. `backend/src/simulation/runProgress.js` uses one SQL
 statement/MVCC snapshot to return run ID/status/start/finish/observation time, configured users,
 and actual persisted user/request/booking counts. These do not trust engine progress counters.
 
@@ -1302,7 +1307,7 @@ are not backfilled; those historical reports remain accessible through existing 
 
 ### 19.3 Delivery and resource management
 
-`simulation/eventStream.js` owns one non-overlapping timer per app, enabled only while subscribed
+`backend/src/simulation/eventStream.js` owns one non-overlapping timer per app, enabled only while subscribed
 clients exist. Every completed poll schedules the next after 500 ms; no busy loop or per-client
 database transaction is retained. Each watched run gets one bounded publication pass; replay
 queries fetch at most 200 rows and share results for equal cursors within the tick. Defaults limit
@@ -1316,7 +1321,7 @@ have no IDs. Database failures close affected streams without exposing internal 
 These timing thresholds are best effort under database/process load, not hard latency promises.
 
 Disconnect removes subscription/drain listeners; the last disconnect cancels the timer. Terminal
-runs remain streamable/open for later verification events. `index.js` drains the engine, shuts
+runs remain streamable/open for later verification events. `backend/src/index.js` drains the engine, shuts
 down the stream service and awaits its current publication work before closing HTTP/database
 resources. New streams are rejected after stream shutdown starts.
 
@@ -1340,7 +1345,7 @@ introduced. README documents response shapes, curl/PowerShell examples, cursors 
 ### 19.5 Validation and remaining work
 
 The new migration was applied to test and simulation databases on the existing PostgreSQL instance.
-`tests/stream.test.js` uses real PostgreSQL and actual HTTP SSE clients. Tests cover persisted initial
+`backend/tests/stream.test.js` uses real PostgreSQL and actual HTTP SSE clients. Tests cover persisted initial
 snapshots/progress, live engine events, completed/stopped runs, reconnect/missed-event replay,
 duplicate-ID deduplication, publication ordering, delayed low-ID commit, rollback, concurrent
 publishers, immutable positions, multiple clients/limits, isolation/auth, heartbeats, disconnect,
@@ -1400,7 +1405,7 @@ dependency was needed for the current numeric metrics and latency statistics.
 ### 20.2 Browser authentication and integration boundaries
 
 A separate local operator password establishes an opaque, eight-hour HttpOnly SameSite=Strict cookie.
-`simulation/operatorSession.js` implements login/read/logout, trusted-Origin validation, CSRF checks
+`backend/src/simulation/operatorSession.js` implements login/read/logout, trusted-Origin validation, CSRF checks
 for mutations, bounded sessions and login rate limiting. Passwords must be at least 16 characters;
 the documented placeholder is rejected. Browser code never receives the control token, provider
 secret, database credentials or run capability. Only the CSRF value is held in frontend memory.
@@ -1497,8 +1502,8 @@ section 20. No external provider, broker, parallel run manager or frontend-only 
 
 Schema v2 adds optional `payment.experiments`; v1 and existing v2 configuration remain compatible.
 The full field/default/bounds table is in `docs/FRONTEND_API_CONTRACTS.md`. Unknown fields are rejected.
-`simulation/paymentExperiments.js` validates controls and executes user payment journeys;
-`simulation/providerFaults.js` applies bounded provider/receiver faults from persisted run configuration.
+`backend/src/simulation/paymentExperiments.js` validates controls and executes user payment journeys;
+`backend/src/simulation/providerFaults.js` applies bounded provider/receiver faults from persisted run configuration.
 
 - Success probability uses the existing seeded SHA-256 input generator, keyed by user ordinal and
   journey. Failure probability is its complement; the UI can edit either. Null preserves fixed outcome.
@@ -1595,7 +1600,7 @@ change was required by this delivery. Browser flows and integration tests use th
 
 ## 22. Comparison, analytics and exports (12 December 2026)
 
-Run comparison now supersedes its earlier unsupported status. `simulation/reportService.js` reads
+Run comparison now supersedes its earlier unsupported status. `backend/src/simulation/reportService.js` reads
 terminal runs and selected immutable verification evidence, producing a typed comparison DTO. No
 simulation engine, booking or payment state behavior changed. Existing verified evidence remains
 immutable, and selected verification IDs cannot be associated with another run. Without verification,
@@ -1630,10 +1635,10 @@ Individual and comparison documents pin selected verification IDs and retain the
 later verification. Unverified preview and generation are separate reads; the saved export freezes
 the generation-time observation. Comparison does not implicitly create a verification verdict.
 
-JSON, escaped HTML and PDF downloads render the saved document. `simulation/reportRender.js` emits
-HTML with sandbox CSP/no scripts and invokes `scripts/render-report.py` for PDF. The renderer uses
+JSON, escaped HTML and PDF downloads render the saved document. `backend/src/simulation/reportRender.js` emits
+HTML with sandbox CSP/no scripts and invokes `backend/scripts/render-report.py` for PDF. The renderer uses
 ReportLab, not browser printing, external services or another infrastructure component. Python is an
-additional local runtime dependency documented in `requirements-reports.txt`. It accepts bounded JSON
+additional local runtime dependency documented in `backend/requirements-reports.txt`. It accepts bounded JSON
 stdin, never a URL/template/path from the request. PDF work is limited to two processes, 15 seconds and
 10 MB output. There is no background queue, scheduler or report artifact directory exposed by API.
 

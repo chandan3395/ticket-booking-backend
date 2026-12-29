@@ -181,7 +181,7 @@ Report generation is bounded to five runs, 20 MB of verification evidence per se
 10 evidence entries per check. PDF includes 20 timeline events/run, fields capped at 1500 characters,
 and explicit Unicode escapes outside Latin-1. JSON/HTML preserve Unicode. PDF uses local ReportLab,
 two simultaneous subprocesses maximum, a 15-second timeout and 10 MB output cap; busy returns 429,
-missing/failed renderer returns 503. Install `requirements-reports.txt`; `REPORT_PYTHON` optionally
+missing/failed renderer returns 503. Install `backend/requirements-reports.txt`; `REPORT_PYTHON` optionally
 selects the Python executable. No external assets, URLs or user-supplied templates are fetched.
 
 Exports omit credentials, signed webhook bytes, emails and idempotency keys. Known configured secret

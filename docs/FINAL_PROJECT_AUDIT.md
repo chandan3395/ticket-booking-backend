@@ -1,5 +1,8 @@
 # Final project audit
 
+The 29 December 2026 structural refactoring addendum at the end of this
+document supersedes the earlier filesystem paths and installation commands.
+
 Audited 12 December 2026 (Asia/Calcutta). This is a local educational simulation platform, not a public production booking service. Results below were executed during this audit; they supersede the earlier 175/34 test counts. Passing tests establish the exercised cases, not proof of every possible concurrency schedule or security condition.
 
 ## Implementation and architecture
@@ -188,3 +191,46 @@ These are recommended interactive configurations. Their behavior classes are int
 3. **Late capture:** One user/seat, advanced payment experiment with 1,000 ms hold TTL and booking expiry action before successful capture. Inspect expired booking, released seat and REFUND_REQUIRED payment. Run verification and export the warning/evidence rather than presenting payment capture as a successful booking.
 
 The next appropriate work is a bounded dependency-maintenance and operational hardening pass, not another feature subsystem.
+
+## Structural refactoring addendum — 29 December 2026
+
+The backend source now lives under `backend/src`. Its existing migrations,
+tests and operational scripts live under `backend/`. The React application
+remains in `frontend/`. Root npm scripts forward to the appropriate package.
+Private environment files remain at the root. The
+[repository structure guide](architecture/REPOSITORY_STRUCTURE.md) contains
+the move map, responsibilities and current commands.
+
+The applications retain separate lockfiles. The backend lockfile retained
+all 459 package versions from the previous root lockfile. The root lockfile
+now describes only the dependency-free orchestration package. No migration
+files, schema, API contracts or business logic were changed. The legacy
+`migrate` and `migrate:down` scripts now use the development-profile runner.
+
+### Verification performed
+
+| Check | Result |
+| --- | --- |
+| `npm --prefix backend ci` | Passed |
+| Root `npm ci --dry-run` | Passed |
+| Backend and frontend `npm ls --depth=0` | Both exited 0. The backend listing included two extraneous local packages. |
+| `npm test` | 13 suites and 180 tests passed |
+| `npm --prefix frontend test` | 6 files and 37 tests passed |
+| `npm --prefix frontend run build` | Passed with Vite and TypeScript |
+| `npm --prefix frontend run lint` | Passed |
+| `npm --prefix frontend run test:browser` | 4 Chromium flows passed, including JSON, HTML and PDF downloads |
+| Backend startup | Ordinary and simulation processes both returned successful database health responses |
+| `npm run migrate:dev`, `npm run migrate:test`, `npm run migrate:simulation` | Each reported no migrations to run on its configured profile |
+| Static relative-import check | 101 source, test, script and migration files checked, with no missing literal imports or cycles found |
+| `git diff --check` | Passed |
+
+The first backend run found two subprocess tests using old paths. Those paths
+were updated and the complete suite passed on the next run. The startup
+processes were terminated after the health checks. Graceful OS shutdown was
+not verified by that check. The static import check covers literal imports
+and requires, and excludes dynamically constructed paths. Browser tests also
+exercise the separate Playwright configuration.
+
+No fresh database creation or migration rollback was performed in this pass.
+No credential scan or security review was performed. Existing audit findings
+above describe the earlier audit and were not revalidated here.
