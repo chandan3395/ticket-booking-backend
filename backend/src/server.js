@@ -7,7 +7,7 @@ const paymentRoutes = require("./routes/payments");
 
 function createApp({ simulation = pool.runtime.simulation, streamOptions } = {}) {
   if (simulation && !pool.runtime.simulation && process.env.NODE_ENV !== "test") throw new Error("Simulation requires dedicated profile");
-  if (simulation && process.env.NODE_ENV === "production") throw new Error("Simulation is forbidden in production");
+  if (simulation && process.env.NODE_ENV === "production" && !pool.runtime.portfolioDemo) throw new Error("Simulation is forbidden in production");
   const app = express();
   if(simulation) {
     app.locals.operatorSessions=require('./simulation/operatorSession').createOperatorSessions();

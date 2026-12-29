@@ -4,7 +4,7 @@ const { receivePaymentEvent } = require("./paymentService");
 
 // Explicit, conservative recovery. Never creates an outcome or assumes timeout means failure.
 async function recoverPayment(paymentId, { runId = null } = {}) {
-  if (process.env.NODE_ENV === "production") throw new Error("Recovery controls are disabled in production");
+  if (process.env.NODE_ENV === "production" && !pool.runtime.portfolioDemo) throw new Error("Recovery controls are disabled in production");
   const found = await pool.query(`SELECT p.*,b.seat_id,e.simulation_run_id FROM payments p
     JOIN bookings b ON b.id=p.booking_id JOIN seats s ON s.id=b.seat_id JOIN events e ON e.id=s.event_id
     WHERE p.id=$1 AND p.provider='mock'`, [paymentId]);

@@ -2,7 +2,7 @@ const pool=require('../db');
 const record=require('./recorder');
 const {delay}=require('./scheduling');
 async function config(runId) {
-  if(!runId||process.env.NODE_ENV==='production'||!['test','simulation'].includes(pool.runtime.profile))return null;
+  if(!runId||(process.env.NODE_ENV==='production'&&!pool.runtime.portfolioDemo)||!['test','simulation'].includes(pool.runtime.profile))return null;
   const {rows:[run]}=await pool.query('SELECT config_snapshot,status FROM simulation_runs WHERE id=$1',[runId]);
   if(!run||!['PREPARING','RUNNING','STOPPING'].includes(run.status))return null;
   const saved=run.config_snapshot.payment.experiments;

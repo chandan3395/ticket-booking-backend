@@ -4,7 +4,7 @@ const pool = require("../db");
 const uuid = value => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const hash = value => crypto.createHash("sha256").update(value).digest("hex");
 function assertEnabled() {
-  if (process.env.NODE_ENV === "production" || !["simulation","test"].includes(pool.runtime.profile)) {
+  if ((process.env.NODE_ENV === "production" && !pool.runtime.portfolioDemo) || !["simulation","test"].includes(pool.runtime.profile)) {
     throw Object.assign(new Error("Simulation controls are disabled"), { status: 404, code: "simulation_disabled" });
   }
 }

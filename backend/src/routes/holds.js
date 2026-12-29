@@ -94,7 +94,7 @@ router.post("/:seatId/hold", async (req, res) => {
       `INSERT INTO bookings (seat_id, user_email, status, hold_expires_at)
        VALUES ($1, $2, 'PENDING', clock_timestamp() + $3 * INTERVAL '1 millisecond')
        RETURNING id, seat_id, user_email, status, hold_expires_at`,
-      [seatId, user_email.trim(), process.env.NODE_ENV!=='production'&&req.simulationRun
+      [seatId, user_email.trim(), (process.env.NODE_ENV!=='production'||pool.runtime.portfolioDemo)&&req.simulationRun
         ? require('../simulation/scenarioSchema').executionConfig(req.simulationRun.config_snapshot).payment.experiments?.holdTtlMs??300000 :300000],
     );
 

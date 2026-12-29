@@ -10,7 +10,8 @@ async function start() {
   await pool.verifyDatabase();
   if (pool.runtime.simulation) releaseInstance = await require("./simulation/lifecycle").acquireInstance();
   await new Promise((resolve, reject) => {
-    server = app.listen(PORT, pool.runtime.simulation ? "127.0.0.1" : undefined, resolve);
+    const host = pool.runtime.portfolioDemo ? "0.0.0.0" : pool.runtime.simulation ? "127.0.0.1" : undefined;
+    server = app.listen(PORT, host, resolve);
     server.once("error", reject);
   });
   console.log(`Server running on port ${PORT}`);

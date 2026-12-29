@@ -180,8 +180,11 @@ describe("Database/profile boundaries",()=>{
     expect(()=>resolveConfig({PGDATABASE:"ticket_booking_simulation"})).toThrow("reserved");
     expect(()=>resolveConfig({APP_PROFILE:"simulation",PGDATABASE:"ticket_booking_simulation",DATABASE_URL:"postgres://localhost/ticket_booking"})).toThrow("must agree");
   });
-  test("simulation cannot start in production",()=>{
+  test("simulation requires an explicit portfolio demo opt-in in production",()=>{
     expect(()=>resolveConfig({NODE_ENV:"production",APP_PROFILE:"simulation",PGDATABASE:"ticket_booking_simulation"})).toThrow("forbidden");
+    expect(()=>resolveConfig({NODE_ENV:"production",APP_PROFILE:"development",PORTFOLIO_DEMO_MODE:"true",MOCK_PAYMENT_SIMULATION_ENABLED:"true",PGDATABASE:"ticket_booking"})).toThrow("forbidden");
+    expect(resolveConfig({NODE_ENV:"production",APP_PROFILE:"simulation",PORTFOLIO_DEMO_MODE:"true",MOCK_PAYMENT_SIMULATION_ENABLED:"true",PGDATABASE:"ticket_booking_simulation"}))
+      .toMatchObject({profile:"simulation",simulation:true,portfolioDemo:true,database:"ticket_booking_simulation"});
   });
   test("ordinary app does not mount simulation controls",async()=>{
     const ordinary=createApp();

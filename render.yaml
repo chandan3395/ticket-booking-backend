@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: ticket-booking-portfolio-demo
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm --prefix backend ci --omit=dev && npm --prefix frontend ci --include=dev && npm run frontend:build
+    startCommand: npm run migrate:simulation && npm run start:simulation
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_PROFILE
+        value: simulation
+      - key: PORTFOLIO_DEMO_MODE
+        value: "true"
+      - key: PGDATABASE
+        value: ticket_booking_simulation
+      - key: DATABASE_URL
+        sync: false
+      - key: SIMULATION_OPERATOR_PASSWORD
+        sync: false
+      - key: SIMULATION_CONTROL_TOKEN
+        generateValue: true
+      - key: MOCK_PAYMENT_WEBHOOK_SECRET
+        generateValue: true
+      - key: MOCK_PAYMENT_SIMULATION_ENABLED
+        value: "true"
+      - key: MOCK_PAYMENT_SIMULATION_TOKEN
+        generateValue: true
+      - key: DEFAULT_TICKET_PRICE_PAISE
+        value: "10000"

@@ -422,7 +422,7 @@ async function receivePaymentEvent({ rawBody, signature }) {
 }
 
 async function simulatePaymentOutcome({ paymentId, outcome, token, delivery = "immediate" }) {
-  if (process.env.NODE_ENV === "production" || process.env.MOCK_PAYMENT_SIMULATION_ENABLED !== "true") {
+  if ((process.env.NODE_ENV === "production" && !pool.runtime.portfolioDemo) || process.env.MOCK_PAYMENT_SIMULATION_ENABLED !== "true") {
     return { outcome: "simulation_disabled" };
   }
   if (!process.env.MOCK_PAYMENT_SIMULATION_TOKEN || !process.env.MOCK_PAYMENT_WEBHOOK_SECRET) {

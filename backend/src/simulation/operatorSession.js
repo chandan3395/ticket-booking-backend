@@ -3,7 +3,7 @@ const {verifySimulationToken}=require('../services/mockPaymentProvider');
 function createOperatorSessions() {
   const sessions=new Map(),attempts=new Map(),cookieName='simulation_operator';
   function trusted(req) {return new Set([`http://127.0.0.1:${req.socket.localPort}`,`http://localhost:${req.socket.localPort}`,
-    process.env.SIMULATION_UI_ORIGIN||'http://127.0.0.1:5173']).has(req.get('origin'));}
+    process.env.SIMULATION_UI_ORIGIN||process.env.RENDER_EXTERNAL_URL||'http://127.0.0.1:5173']).has(req.get('origin'));}
   function lookup(req) {
     for(const [id,s] of sessions) if(s.expires<Date.now()) sessions.delete(id);
     const token=(req.get('cookie')||'').split(';').map(x=>x.trim()).find(x=>x.startsWith(`${cookieName}=`))?.slice(cookieName.length+1);

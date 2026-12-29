@@ -56,12 +56,15 @@ npm test -- --runTestsByPath tests/payment.test.js
 - `PORT`: defaults to 3000.
 - `MOCK_PAYMENT_WEBHOOK_SECRET`: locally generated secret for HMAC-SHA256 events.
 - `MOCK_PAYMENT_SIMULATION_ENABLED`: explicitly set to `true` to enable the testing endpoint.
-  Defaults to disabled. It remains disabled when `NODE_ENV=production`, even if set to true.
+  Defaults to disabled. Production remains disabled unless the simulation profile also has
+  the deployment-only `PORTFOLIO_DEMO_MODE=true` opt-in.
 - `MOCK_PAYMENT_SIMULATION_TOKEN`: separate locally generated token required by the testing
   endpoint. Do not reuse the webhook secret or commit actual values.
 - `DEFAULT_TICKET_PRICE_PAISE`: default event price (10000 = INR 100).
 - `HOLD_EXPIRATION_INTERVAL_MS`: worker interval, default 15000.
 - `HOLD_EXPIRATION_BATCH_SIZE`: worker batch size, default 100.
+
+For the hosted portfolio deployment, see [Render + Neon deployment](docs/DEPLOYMENT_RENDER_NEON.md).
 
 Generate each local secret separately, for example with
 `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`.
