@@ -39,6 +39,18 @@ production exception for the existing simulation and mock-payment guards. The
 operator login is still required for dashboard controls. The password is not
 shown in the page or included in the repository.
 
+During a replacement deploy, Render first requires the new instance to pass its
+HTTP health check, then switches traffic and sends `SIGTERM` to the old instance.
+The new instance listens and reports `/health` as healthy in standby, while
+simulation, booking, and session API requests return `503` with `Retry-After: 2`.
+Static dashboard assets continue to be served. It retries the
+existing PostgreSQL advisory lock every second. After the old process stops its
+engine and worker, closes HTTP connections, and releases the lock, the new
+instance acquires it, marks any unfinished prior runs interrupted, and only then
+enables simulation routes and starts the worker. The lock wait is bounded to five
+minutes; timeout or database-target mismatch fails startup without activating a
+second engine. [Render deployment lifecycle](https://render.com/articles/how-render-handles-deploy-failures)
+
 Render supplies `PORT`; the existing server uses it and binds to `0.0.0.0` for
 this opt-in. The backend accepts Render's `RENDER_EXTERNAL_URL` as the trusted
 dashboard origin. If you later add a custom domain, set
@@ -83,10 +95,14 @@ Required by the Blueprint:
 - `MOCK_PAYMENT_WEBHOOK_SECRET` (Render-generated)
 - `MOCK_PAYMENT_SIMULATION_ENABLED=true`
 - `MOCK_PAYMENT_SIMULATION_TOKEN` (Render-generated)
+- `DEFAULT_TICKET_PRICE_PAISE=10000`
+- `SIMULATION_LOCK_RETRY_INTERVAL_MS=1000`
+- `SIMULATION_LOCK_ACQUIRE_TIMEOUT_MS=300000`
 
-Optional existing settings keep their defaults: `DEFAULT_TICKET_PRICE_PAISE=10000`,
-`HOLD_EXPIRATION_INTERVAL_MS=15000`, and `HOLD_EXPIRATION_BATCH_SIZE=100`.
-Render assigns `PORT`; do not hardcode it.
+Optional existing settings keep their defaults: `HOLD_EXPIRATION_INTERVAL_MS=15000`
+and `HOLD_EXPIRATION_BATCH_SIZE=100`.
+Render assigns `PORT`; do not hardcode it. The lock retry variables can be omitted
+to use their built-in one-second interval and five-minute timeout.
 
 ## Local checks before pushing
 

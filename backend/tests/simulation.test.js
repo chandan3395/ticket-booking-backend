@@ -158,6 +158,67 @@ describe("Simulation foundation", () => {
     expect((await control("post",`/simulation/runs/${run.run.id}/stop`)).status).toBe(202);
   });
 
+  test("replacement waits for the advisory lock and acquires it after release",async()=>{
+    const {acquireInstance,acquireInstanceWithRetry}=require("../src/simulation/lifecycle");
+    const owner=await acquireInstance();
+    let acquired=false;
+    const waiting=acquireInstanceWithRetry({retryIntervalMs:10,timeoutMs:1000}).then(release=>{acquired=true;return release;});
+    await new Promise(resolve=>setTimeout(resolve,40));
+    expect(acquired).toBe(false);
+    await owner();
+    const replacement=await waiting;
+    expect(typeof replacement).toBe("function");
+    await replacement();
+  });
+
+  test("lock standby remains healthy and rejects application requests temporarily",async()=>{
+    const standby=createApp({simulation:true,simulationReady:false});
+    const health=await request(standby).get("/health");
+    expect(health.status).toBe(200);
+    expect(health.body.simulation).toBe("standby");
+    expect((await request(standby).get("/health/db")).status).toBe(200);
+    const session=await request(standby).get("/simulation/session");
+    expect(session.status).toBe(503);
+    expect(session.headers["retry-after"]).toBe("2");
+    expect(session.body.code).toBe("simulation_standby");
+    expect((await request(standby).get("/events")).status).toBe(503);
+  });
+
+  test("lock wait timeout and shutdown cancellation fail closed",async()=>{
+    const {acquireInstance,acquireInstanceWithRetry}=require("../src/simulation/lifecycle");
+    const owner=await acquireInstance();
+    await expect(acquireInstanceWithRetry({retryIntervalMs:10,timeoutMs:60})).rejects.toMatchObject({code:"simulation_lock_timeout"});
+    const abort=new AbortController();
+    const waiting=acquireInstanceWithRetry({retryIntervalMs:10,timeoutMs:1000,signal:abort.signal});
+    await new Promise(resolve=>setTimeout(resolve,20));
+    abort.abort();
+    await expect(waiting).resolves.toBeNull();
+    await owner();
+  });
+
+  test("transient database connection errors retry without taking an unowned lock",async()=>{
+    const {acquireInstance,acquireInstanceWithRetry}=require("../src/simulation/lifecycle");
+    const owner=await acquireInstance();
+    const verify=pool.verifyDatabase;
+    let attempts=0;
+    pool.verifyDatabase=async()=>{
+      attempts++;
+      if(attempts===1)throw Object.assign(new Error("temporary database disconnect"),{code:"ECONNRESET"});
+      return verify();
+    };
+    try {
+      const waiting=acquireInstanceWithRetry({retryIntervalMs:10,timeoutMs:1000});
+      await new Promise(resolve=>setTimeout(resolve,30));
+      await owner();
+      const replacement=await waiting;
+      expect(attempts).toBeGreaterThan(1);
+      expect(typeof replacement).toBe("function");
+      await replacement();
+    } finally {
+      pool.verifyDatabase=verify;
+    }
+  });
+
   test("a transaction admitted before stop prevents premature terminal status",async()=>{
     const run=await fixtureRun();const fixture=await fixtureEvent(run);
     const client=await pool.connect();

@@ -29,3 +29,7 @@ services:
         generateValue: true
       - key: DEFAULT_TICKET_PRICE_PAISE
         value: "10000"
+      - key: SIMULATION_LOCK_RETRY_INTERVAL_MS
+        value: "1000"
+      - key: SIMULATION_LOCK_ACQUIRE_TIMEOUT_MS
+        value: "300000"

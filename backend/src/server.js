@@ -5,10 +5,11 @@ const holdRoutes = require("./routes/holds");
 const bookingRoutes = require("./routes/bookings");
 const paymentRoutes = require("./routes/payments");
 
-function createApp({ simulation = pool.runtime.simulation, streamOptions } = {}) {
+function createApp({ simulation = pool.runtime.simulation, streamOptions, simulationReady = process.env.NODE_ENV !== "production" } = {}) {
   if (simulation && !pool.runtime.simulation && process.env.NODE_ENV !== "test") throw new Error("Simulation requires dedicated profile");
   if (simulation && process.env.NODE_ENV === "production" && !pool.runtime.portfolioDemo) throw new Error("Simulation is forbidden in production");
   const app = express();
+  app.locals.simulationReady = !simulation || simulationReady;
   if(simulation) {
     app.locals.operatorSessions=require('./simulation/operatorSession').createOperatorSessions();
     app.use((req,res,next)=>{if(req.url.startsWith('/api/'))req.url=req.url.slice(4);next();});
@@ -35,6 +36,10 @@ function createApp({ simulation = pool.runtime.simulation, streamOptions } = {})
   app.use((req,res,next) => { req.body ??= {}; next(); });
   if(simulation) {
     app.use(express.static(require('node:path').join(require('./config/paths').projectRoot,'frontend','dist')));
+    app.use((req,res,next)=>{
+      if(app.locals.simulationReady||req.path==="/health"||req.path==="/health/db")return next();
+      return res.status(503).set("Retry-After","2").json({error:"Simulation instance is waiting for the database lock",code:"simulation_standby"});
+    });
     app.use('/simulation/session',app.locals.operatorSessions.routes());
   }
   app.use(require("./simulation/requestContext").runScope(simulation));
@@ -44,6 +49,7 @@ function createApp({ simulation = pool.runtime.simulation, streamOptions } = {})
     res.status(200).json({
       status: "ok",
       message: "Ticket booking API is running",
+      ...(simulation?{simulation:app.locals.simulationReady?"active":"standby"}:{}),
     });
   });
 

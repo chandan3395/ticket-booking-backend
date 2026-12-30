@@ -322,6 +322,22 @@ describe("Mock payment lifecycle", () => {
     await expectStates("PENDING", "PENDING", "HELD");
   });
 
+  test.each(["SUCCESS","FAILURE"])("portfolio demo opt-in permits production mock outcome %s",async outcome=>{
+    const env=process.env.NODE_ENV,portfolioDemo=pool.runtime.portfolioDemo;
+    try {
+      process.env.NODE_ENV="production";
+      pool.runtime.portfolioDemo=true;
+      await createPayment(`portfolio-demo-${outcome.toLowerCase()}`);
+      const result=await simulate(outcome);
+      expect(result.status).toBe(200);
+      expect(result.body.outcome).toBe(outcome==="SUCCESS"?"confirmed":"payment_failed");
+      await expectStates(outcome==="SUCCESS"?"SUCCEEDED":"FAILED",outcome==="SUCCESS"?"CONFIRMED":"PENDING",outcome==="SUCCESS"?"BOOKED":"HELD");
+    } finally {
+      process.env.NODE_ENV=env;
+      pool.runtime.portfolioDemo=portfolioDemo;
+    }
+  });
+
   test("capture after cancellation requires refund and leaves seat available", async () => {
     await createPayment();
     expect((await request(app).post(`/bookings/${bookingId}/cancel`)).status).toBe(200);
